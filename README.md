@@ -1,3 +1,3 @@
-# Meitu Web Automation
+# HRS Idea Auto
 
-Proyek bot untuk mengeklik elemen dan membaca data di halaman web. Implementasi akan mengikuti alur dan situs target yang ditentukan.
+Project bot Telegram untuk alur trial Idea.ai. Target alurnya mencakup login, verifikasi akun, pemeriksaan tagihan hari ini, dan laporan hasil di Telegram.
