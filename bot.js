@@ -103,11 +103,8 @@ function menuText(card, account, count = Number(card) + Number(account)) {
 bot.start(ctx => ctx.chat.type === 'private' ? showMenu(ctx) : ctx.reply('Buka bot di chat pribadi.'))
 bot.hears('Set Akun', async ctx => {
   if (ctx.chat.type !== 'private') return
-  const message = await ctx.reply('1/2 · Buka Idea.ai, pilih Register dan masukkan email milikmu. Setelah situs meminta kode, kembali ke sini.', Markup.inlineKeyboard([
-    [Markup.button.url('Buka Idea.ai', url.href)],
-    [Markup.button.callback('Situs sudah meminta OTP', 'account_email')]
-  ]))
-  ctx.session.accountSetup = { id: message.message_id, step: 1 }
+  await ctx.reply('Kirim alamat email akun lu saja. Password dan OTP diisi langsung di situs Idea.ai.')
+  ctx.session.accountSetup = { step: 'email' }
   ctx.session.account = false
 })
 
@@ -153,6 +150,20 @@ bot.command('trial', checkTrial)
 bot.action('check', async ctx => {
   await ctx.answerCbQuery()
   return checkTrial(ctx)
+})
+bot.on('text', async ctx => {
+  if (ctx.chat.type !== 'private' || ctx.session.accountSetup?.step !== 'email') return
+  const email = ctx.message.text.trim()
+  if (!/^[^\s@|]+@[^\s@|]+\.[^\s@|]+$/.test(email) || email.length > 254) {
+    if (email.includes('|')) await ctx.deleteMessage().catch(() => {})
+    return ctx.reply('Kirim satu alamat email saja, misalnya nama@example.com.')
+  }
+  const message = await ctx.reply('Email sudah disetel untuk sesi ini. Buka Idea.ai dan masukkan email yang sama. Kalau situs meminta kode, tekan tombol di bawah.', Markup.inlineKeyboard([
+    [Markup.button.url('Buka Idea.ai', url.href)],
+    [Markup.button.callback('Situs sudah meminta OTP', 'account_email')]
+  ]))
+  ctx.session.email = email
+  ctx.session.accountSetup = { id: message.message_id, step: 1 }
 })
 bot.catch(() => console.error('Gagal menangani permintaan Telegram'))
 for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => bot.stop(signal))
