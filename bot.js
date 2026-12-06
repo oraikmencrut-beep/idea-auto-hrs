@@ -87,31 +87,63 @@ bot.use(session({ defaultSession: () => ({ card: false, account: false }) }))
 function showMenu(ctx) {
   const { card, account } = ctx.session
   const count = Number(card) + Number(account)
-  return ctx.reply([
+  return ctx.reply(menuText(card, account, count), menu)
+}
+
+function menuText(card, account, count = Number(card) + Number(account)) {
+  return [
     'HRS Idea Auto',
     'Persiapan ' + count + '/2',
     (card ? '✅' : '⬜') + ' VCC siap',
-    (account ? '✅' : '⬜') + ' Akun siap',
+    (account ? '✅' : '⬜') + ' Login akun dikonfirmasi user',
     count === 2 ? 'Tekan Mulai Proses untuk cek halaman penawaran.' : 'Konfirmasi kedua tahap dulu.'
-  ].join('\n'), menu)
+  ].join('\n')
 }
 
 bot.start(ctx => ctx.chat.type === 'private' ? showMenu(ctx) : ctx.reply('Buka bot di chat pribadi.'))
-for (const [label, key, prompt] of [
-  ['Set VCC', 'card', 'Siapkan kartu untuk diisi langsung di checkout resmi.'],
-  ['Set Akun', 'account', 'Siapkan akun untuk login langsung di Idea.ai.']
-]) {
-  bot.hears(label, ctx => {
-    if (ctx.chat.type !== 'private') return
-    return ctx.reply(prompt, Markup.inlineKeyboard([[Markup.button.callback('Sudah siap', 'ready_' + key)]]))
-  })
-  bot.action('ready_' + key, async ctx => {
-    await ctx.answerCbQuery()
-    if (ctx.chat?.type !== 'private') return
-    ctx.session[key] = true
-    return showMenu(ctx)
-  })
-}
+bot.hears('Set Akun', async ctx => {
+  if (ctx.chat.type !== 'private') return
+  const message = await ctx.reply('1/2 · Buka Idea.ai, pilih Register dan masukkan email milikmu. Setelah situs meminta kode, kembali ke sini.', Markup.inlineKeyboard([
+    [Markup.button.url('Buka Idea.ai', url.href)],
+    [Markup.button.callback('Situs sudah meminta OTP', 'account_email')]
+  ]))
+  ctx.session.accountSetup = { id: message.message_id, step: 1 }
+  ctx.session.account = false
+})
+
+bot.action(['account_email', 'account_done', 'ready_account'], async ctx => {
+  if (ctx.chat?.type !== 'private') return ctx.answerCbQuery()
+  const setup = ctx.session.accountSetup
+  const emailStep = ctx.callbackQuery.data === 'account_email'
+  if (!setup || setup.id !== ctx.callbackQuery.message?.message_id ||
+      ctx.callbackQuery.data === 'ready_account' || setup.step !== (emailStep ? 1 : 2)) {
+    return ctx.answerCbQuery('Pakai langkah terbaru dari Set Akun.')
+  }
+  await ctx.answerCbQuery()
+  if (emailStep) {
+    await ctx.editMessageText('2/2 · Cek inbox email, lalu masukkan OTP di halaman Idea.ai yang tadi. Setelah berhasil masuk, konfirmasi di sini.', Markup.inlineKeyboard([
+      [Markup.button.callback('Saya sudah berhasil masuk', 'account_done')]
+    ]))
+    setup.step = 2
+    return
+  }
+  await ctx.editMessageText(menuText(ctx.session.card, true))
+  ctx.session.account = true
+  delete ctx.session.accountSetup
+})
+
+bot.hears('Set VCC', ctx => {
+  if (ctx.chat.type !== 'private') return
+  return ctx.reply('Siapkan kartu untuk diisi langsung di checkout resmi.', Markup.inlineKeyboard([
+    [Markup.button.callback('Sudah siap', 'ready_card')]
+  ]))
+})
+bot.action('ready_card', async ctx => {
+  await ctx.answerCbQuery()
+  if (ctx.chat?.type !== 'private') return
+  ctx.session.card = true
+  return showMenu(ctx)
+})
 bot.hears('▶️ Mulai Proses', ctx => {
   if (ctx.chat.type !== 'private') return
   if (!ctx.session.card || !ctx.session.account) return showMenu(ctx)
