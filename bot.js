@@ -1,4 +1,4 @@
-import { Telegraf, Markup } from 'telegraf'
+import { Telegraf, Markup, session } from 'telegraf'
 import { chromium } from 'playwright'
 
 const url = new URL(process.env.IDEA_TRIAL_URL || 'https://www.idea.ai/')
@@ -38,7 +38,42 @@ async function checkTrial(ctx) {
     try { await browser?.close() } finally { busy = false }
   }
 }
-bot.start(ctx => ctx.reply('HRS Idea Auto • Pakai /trial buat cek halaman trial Idea.ai.', buttons))
+const menu = Markup.keyboard([['Set VCC', 'Set Akun'], ['▶️ Mulai Proses']]).resize()
+bot.use(session({ defaultSession: () => ({ card: false, account: false }) }))
+
+function showMenu(ctx) {
+  const { card, account } = ctx.session
+  const count = Number(card) + Number(account)
+  return ctx.reply([
+    'HRS Idea Auto',
+    'Persiapan ' + count + '/2',
+    (card ? '✅' : '⬜') + ' VCC siap',
+    (account ? '✅' : '⬜') + ' Akun siap',
+    count === 2 ? 'Tekan Mulai Proses untuk cek halaman penawaran.' : 'Konfirmasi kedua tahap dulu.'
+  ].join('\n'), menu)
+}
+
+bot.start(ctx => ctx.chat.type === 'private' ? showMenu(ctx) : ctx.reply('Buka bot di chat pribadi.'))
+for (const [label, key, prompt] of [
+  ['Set VCC', 'card', 'Siapkan kartu untuk diisi langsung di checkout resmi.'],
+  ['Set Akun', 'account', 'Siapkan akun untuk login langsung di Idea.ai.']
+]) {
+  bot.hears(label, ctx => {
+    if (ctx.chat.type !== 'private') return
+    return ctx.reply(prompt, Markup.inlineKeyboard([[Markup.button.callback('Sudah siap', 'ready_' + key)]]))
+  })
+  bot.action('ready_' + key, async ctx => {
+    await ctx.answerCbQuery()
+    if (ctx.chat?.type !== 'private') return
+    ctx.session[key] = true
+    return showMenu(ctx)
+  })
+}
+bot.hears('▶️ Mulai Proses', ctx => {
+  if (ctx.chat.type !== 'private') return
+  if (!ctx.session.card || !ctx.session.account) return showMenu(ctx)
+  return checkTrial(ctx)
+})
 bot.command('trial', checkTrial)
 bot.action('check', async ctx => {
   await ctx.answerCbQuery()
