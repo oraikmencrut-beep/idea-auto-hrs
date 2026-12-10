@@ -84,6 +84,7 @@ function locator(selector, page) {
       return true
     },
     check: async () => { page.agreeChecked = true; return true },
+    isChecked: async () => page.agreeChecked === true,
     fill: async () => true,
     type: async () => true,
     press: async () => true,

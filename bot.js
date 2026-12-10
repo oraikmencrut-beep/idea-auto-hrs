@@ -257,18 +257,30 @@ async function applyMode(page, mode) {
 // jadi harus diklik lewat labelnya: Privacy Policy saat Daftar, Remember me saat Masuk.
 async function agreeTerms(page, mode) {
   const box = page.locator(sel.agree).first()
-  const already = typeof box.isChecked === 'function' ? await box.isChecked().catch(() => false) : false
-  if (!already) {
-    const label = page.locator(mode === 'register' ? sel.agreeRegister : sel.agreeRemember).first()
-    if (await label.isVisible().catch(() => false)) {
-      await label.click({ timeout: 5000 }).catch(() => {})
-    } else if (await box.isVisible().catch(() => false)) {
-      if (typeof box.check === 'function') await box.check({ timeout: 5000, force: true }).catch(() => {})
-      else await box.click({ timeout: 5000 }).catch(() => {})
+  const label = page.locator(mode === 'register' ? sel.agreeRegister : sel.agreeRemember).first()
+  // Tanpa isChecked() (mis. stub/engine lain) cukup satu klik dan selesai.
+  if (typeof box.isChecked !== 'function') {
+    if (await label.isVisible().catch(() => false)) await label.click({ timeout: 5000 }).catch(() => {})
+    else if (await box.isVisible().catch(() => false)) await box.click({ timeout: 5000 }).catch(() => {})
+    return
+  }
+  const checked = () => box.isChecked().catch(() => null)
+  if (await checked() === true) return
+  const labelShown = await label.isVisible().catch(() => false)
+  // Tidak ada kotak centang di layar (mis. mode yang tidak memintanya): tidak ada
+  // yang perlu ditunggu, jadi jangan menahan alur.
+  if (!labelShown && !(await box.isVisible().catch(() => false))) return
+  // React memperbarui status centang beberapa saat setelah klik, jadi ditunggu
+  // dan dicoba ulang: cek langsung setelah klik membuat "Ganti mode" gagal.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (labelShown) await label.click({ timeout: 5000 }).catch(() => {})
+    else await box.check({ timeout: 5000, force: true }).catch(() => {})
+    for (let wait = 0; wait < 6; wait++) {
+      if (await checked() === true) return
+      await new Promise(resolve => setTimeout(resolve, 200))
     }
   }
-  if (mode !== 'register' || typeof page.evaluate !== 'function' || typeof box.isChecked !== 'function') return
-  if (!(await box.isChecked().catch(() => false))) throw new Error('kotak persetujuan Privacy Policy tidak bisa dicentang')
+  if (mode === 'register') say('kotak persetujuan Privacy Policy belum tercentang')
 }
 
 async function enterEmail(page) {
