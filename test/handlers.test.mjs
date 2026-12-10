@@ -67,15 +67,23 @@ const visible = s => {
     : /type=password/.test(s) ? 'password'
     : /type=submit/.test(s) ? 'submit'
     : /type=email/.test(s) ? 'email'
+    : /input\\[type=checkbox\\]/.test(s) ? 'agree'
+    : /role=dialog/.test(s) ? 'dialog'
     : /emasuk|login|sign/i.test(s) ? 'login' : 'other'
-  return list.includes(kind)
+  // Di halaman asli, tombol submit selalu ikut tampil bersama field password.
+  return list.includes(kind) || (kind === 'submit' && list.includes('password'))
 }
 
 function locator(selector, page) {
   const self = {
     first: () => self,
     isVisible: async () => visible(selector) && !(page.submitted && /one-time-code|otp|code i|inputmode=numeric/.test(selector)),
-    click: async () => { if (/type=submit/.test(selector)) page.submitted = true; return true },
+    click: async () => {
+      if (/type=submit/.test(selector)) page.submitted = true
+      if (/label|checkbox/.test(selector)) page.agreeChecked = true
+      return true
+    },
+    check: async () => { page.agreeChecked = true; return true },
     fill: async () => true,
     type: async () => true,
     press: async () => true,
@@ -85,19 +93,24 @@ function locator(selector, page) {
 }
 
 class FakePage {
-  constructor() { this.submitted = false }
+  constructor() { this.submitted = false; this.agreeChecked = false }
   url() { return process.env.STUB_URL || 'https://www.idea.ai/' }
   on() {}
   async goto() { return { ok: () => true, status: () => 200 } }
   locator(selector) { return locator(selector, this) }
   getByText() { return locator('text', this) }
+  // Hanya dua pemanggil: signedIn (arg objek) dan authNotice (arg selector).
+  async evaluate(fn, arg) {
+    if (arg && typeof arg === 'object') return process.env.STUB_LOGGED_IN === '1'
+    return process.env.STUB_NOTICE || ''
+  }
   async waitForLoadState() {}
   async waitForTimeout() {}
   async screenshot() { return Buffer.from('png-stub') }
 }
 
 class FakeBrowser {
-  constructor() { this.handlers = {} }
+  constructor(dir) { this.handlers = {}; this.dir = dir }
   on(ev, fn) { this.handlers[ev] = fn; return this }
   pages() { return [] }
   async newPage() { return new FakePage() }
@@ -106,7 +119,14 @@ class FakeBrowser {
 
 export const chromium = {
   async launch() { return new FakeBrowser() },
-  async launchPersistentContext() { return new FakeBrowser() }
+  // Meniru Playwright asli: path wajib string, kalau undefined keluar TypeError yang sama.
+  async launchPersistentContext(dir) {
+    if (typeof dir !== 'string' || !dir) {
+      throw new TypeError("browserType.launchPersistentContext: The 'path' argument must be of type string. Received " + (dir === undefined ? 'undefined' : typeof dir))
+    }
+    globalThis.__stubContextDir = dir
+    return new FakeBrowser(dir)
+  }
 }
 `)
 
@@ -293,6 +313,68 @@ await scenario('/lepaskan mengosongkan email akun', async () => {
   assert.equal(last(leave), 'Sesi VPS akun ini dilepas.')
 })
 
+// Regresi: dulu openLogin membaca login.dir yang tidak pernah diisi sehingga
+// launchPersistentContext menerima undefined dan gagal sebelum halaman terbuka.
+await scenario('folder sesi dikirim sebagai string ke launchPersistentContext', async () => {
+  const fresh = session()
+  const link = makeCtx(fresh)
+  visible('email,password')
+  delete globalThis.__stubContextDir
+  await bot.registry.hears.get('Set Akun')(link)
+  link.message = { text: 'akun.uji@example.com|rahasia123', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  assert.equal(globalThis.__stubContextDir, '.sessions/12345')
+  assert.equal(fresh.login.dir, '.sessions/12345')
+  assert.equal(fresh.login.chatId, 12345)
+  assert.ok(!link.replies.some(r => r.includes('Gagal membuka halaman login')), link.replies.join(' / '))
+  assert.ok(link.replies.some(r => r.includes('🔐 Login dari VPS')))
+})
+
+await scenario('ganti mode ke Daftar mengisi ulang form dan mencentang persetujuan', async () => {
+  const fresh = session()
+  const link = makeCtx(fresh)
+  visible('email,password')
+  await bot.registry.hears.get('Set Akun')(link)
+  link.message = { text: 'akun.uji@example.com|rahasia123', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  visible('email,password,dialog,agree')
+  await bot.registry.action.get('account_mode_register')(link)
+  assert.equal(fresh.login.mode, 'register')
+  assert.equal(fresh.login.page.agreeChecked, true)
+  assert.ok(link.replies.some(r => r.includes('Mode diganti ke Daftar')), link.replies.join(' / '))
+})
+
+await scenario('penolakan situs diteruskan apa adanya dan akun jadi manual', async () => {
+  const fresh = session()
+  const link = makeCtx(fresh)
+  visible('email,password')
+  await bot.registry.hears.get('Set Akun')(link)
+  link.message = { text: 'akun.uji@example.com|rahasia123', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  visible('email,password,submit')
+  process.env.STUB_NOTICE = 'The password you entered for the email address is incorrect.'
+  await bot.registry.action.get('account_submit')(link)
+  delete process.env.STUB_NOTICE
+  assert.equal(fresh.account, 'manual')
+  assert.equal(fresh.login.step, 'error')
+  assert.ok(link.replies.some(r => r.includes('Situs menolak form') && r.includes('is incorrect')), link.replies.join(' / '))
+})
+
+await scenario('modal tertutup setelah kirim dianggap berhasil login', async () => {
+  const fresh = session()
+  const link = makeCtx(fresh)
+  visible('email,password')
+  await bot.registry.hears.get('Set Akun')(link)
+  link.message = { text: 'akun.uji@example.com|rahasia123', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  visible('email,password,submit')
+  process.env.STUB_LOGGED_IN = '1'
+  await bot.registry.action.get('account_submit')(link)
+  delete process.env.STUB_LOGGED_IN
+  assert.equal(fresh.account, 'confirmed')
+  assert.ok(link.replies.some(r => r.includes('Berhasil login ke akun akun.uji@example.com')), link.replies.join(' / '))
+})
+
 for (const timer of timers) clearInterval(timer)
 for (const line of results) console.log('RESULT ' + JSON.stringify(line))
 process.exit(0)
@@ -333,7 +415,7 @@ for (const name of [...results.keys()]) {
 
 test('seluruh skenario handler selesai tanpa error', () => {
   assert.equal(run.status, 0, run.out)
-  assert.equal(results.size, 18, 'jumlah skenario berubah:\n' + run.out)
+  assert.equal(results.size, 22, 'jumlah skenario berubah:\n' + run.out)
 })
 
 // Batas keamanan URL: hanya HTTPS resmi idea.ai yang diterima.

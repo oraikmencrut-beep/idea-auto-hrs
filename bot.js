@@ -1,16 +1,32 @@
 import { Telegraf, Markup, session } from 'telegraf'
 import { chromium } from 'playwright'
 
-// TODO VERIFIKASI: rute login/register, iframe, dan Cloudflare Idea.ai belum terbukti.
+// Alur auth idea.ai diperiksa langsung ke situs (2026-12-10): login bukan halaman
+// terpisah, melainkan modal div[role=dialog] di beranda yang dibuka tombol "Log in".
+// Modal selalu terbuka dalam mode Daftar; mode Masuk dipilih lewat span di paragraf
+// "Already have an account? Log in". Pesan kesalahan situs muncul di paragraf yang sama.
 // Semua selector bisa ditimpa dari .env tanpa menyentuh kode ini.
+const dialog = '[role=dialog]'
 const sel = {
-  email: process.env.IDEA_SEL_EMAIL || 'input[type=email], input[autocomplete=email], input[name*=email i]',
-  password: process.env.IDEA_SEL_PASSWORD || 'input[type=password], input[name*=password i]',
+  dialog,
+  openAuth: process.env.IDEA_SEL_OPEN_AUTH || 'header button:has-text("Log in"):visible, button:has-text("Log in"):visible',
+  modeLogin: process.env.IDEA_SEL_MODE_LOGIN || dialog + ' p span:has-text("Log in"), ' + dialog + ' p button:has-text("Log in")',
+  modeRegister: process.env.IDEA_SEL_MODE_REGISTER || dialog + ' p span:has-text("Register"), ' + dialog + ' p button:has-text("Register")',
+  submitLogin: process.env.IDEA_SEL_SUBMIT_LOGIN || dialog + ' button[type=submit]:has-text("Log in")',
+  submitRegister: process.env.IDEA_SEL_SUBMIT_REGISTER || dialog + ' button[type=submit]:has-text("Register")',
+  notice: process.env.IDEA_SEL_NOTICE || dialog + ' p',
+  email: process.env.IDEA_SEL_EMAIL || dialog + ' input[name=email], input[type=email], input[autocomplete=email]',
+  password: process.env.IDEA_SEL_PASSWORD || dialog + ' input[name=password], input[type=password]',
+  agree: process.env.IDEA_SEL_AGREE || dialog + ' input[type=checkbox]',
+  agreeRegister: process.env.IDEA_SEL_AGREE_REGISTER || dialog + ' label:has-text("Privacy Policy")',
+  agreeRemember: process.env.IDEA_SEL_AGREE_REMEMBER || dialog + ' label:has-text("Remember me")',
   otp: process.env.IDEA_SEL_OTP || 'input[autocomplete=one-time-code], input[name*=otp i], input[name*=code i], input[inputmode=numeric]',
-  submit: process.env.IDEA_SEL_SUBMIT || 'button[type=submit], input[type=submit]',
-  register: process.env.IDEA_SEL_REGISTER || 'text=/^(daftar|register|sign ?up)$/i',
-  login: process.env.IDEA_SEL_LOGIN || 'text=/^(masuk|login|sign ?in)$/i'
+  submit: process.env.IDEA_SEL_SUBMIT || dialog + ' button[type=submit]:has-text("Register"), ' + dialog + ' button[type=submit]:has-text("Log in"), ' + dialog + ' button[type=submit]'
 }
+// Mode form: "login" memakai akun yang sudah ada, "register" membuat akun baru.
+const AUTH_MODE = process.env.IDEA_AUTH_MODE === 'register' ? 'register' : 'login'
+// Kalimat kesalahan yang dipakai situs (mis. "The password you entered ... is incorrect").
+const AUTH_ERROR_RE = /(incorrect|wrong password|not registered|no account|already (?:registered|exists|in use)|invalid|opps|something went wrong|required|at least \d+|too short|blocked|suspended|could ?n[o']t|could not)/i
 const OTP_TIMEOUT = Number(process.env.IDEA_OTP_TIMEOUT_MIN || 10) * 60_000
 const OTP_MAX = Number(process.env.IDEA_OTP_MAX || 3)
 const OTP_RE = /^\d{4,8}$/
@@ -185,9 +201,64 @@ async function submit(page) {
   return email.press('Enter')
 }
 
+function isVisible(page, selector) {
+  return page.locator(selector).first().isVisible().catch(() => false)
+}
+
+// idea.ai membuka form auth sebagai modal di beranda, bukan di halaman /login terpisah.
+// Tombol "Log in" baru dirender setelah bundle JavaScript jalan, jadi ditunggu dulu.
+async function openAuthDialog(page) {
+  if (await isVisible(page, sel.email)) return
+  for (let i = 0; i < 15; i++) {
+    const opener = page.locator(sel.openAuth).first()
+    if (await opener.isVisible().catch(() => false)) {
+      await opener.click({ timeout: 5000 }).catch(() => say('tombol Log in tidak bisa diklik'))
+      if (await isVisible(page, sel.email)) return
+    }
+    await new Promise(resolve => setTimeout(resolve, 1000))
+  }
+  await pick(page, sel.email, 'email di modal')
+}
+
+// Modal idea.ai berganti mode lewat tautan kecil, bukan halaman baru: span di mode
+// Daftar, button di mode Masuk. Setelah diklik, tombol submit harus ikut berubah;
+// kalau tidak, form akan terisi di mode yang salah dan ditolak situs.
+async function applyMode(page, mode) {
+  const toggle = page.locator(mode === 'register' ? sel.modeRegister : sel.modeLogin).first()
+  if (await toggle.isVisible().catch(() => false)) {
+    await toggle.click({ timeout: 5000 }).catch(() => {})
+    await new Promise(resolve => setTimeout(resolve, 900))
+  }
+  await pick(page, sel.password, 'password')
+  const wanted = mode === 'register' ? sel.submitRegister : sel.submitLogin
+  if (typeof page.evaluate !== 'function') return
+  for (let i = 0; i < 12; i++) {
+    if (await isVisible(page, wanted)) return
+    await new Promise(resolve => setTimeout(resolve, 500))
+  }
+  throw new Error('modal situs tidak mau pindah ke mode ' + mode)
+}
+
+// Kotak centang idea.ai memakai input transparan (opacity 0, pointer-events none),
+// jadi harus diklik lewat labelnya: Privacy Policy saat Daftar, Remember me saat Masuk.
+async function agreeTerms(page, mode) {
+  const box = page.locator(sel.agree).first()
+  const already = typeof box.isChecked === 'function' ? await box.isChecked().catch(() => false) : false
+  if (!already) {
+    const label = page.locator(mode === 'register' ? sel.agreeRegister : sel.agreeRemember).first()
+    if (await label.isVisible().catch(() => false)) {
+      await label.click({ timeout: 5000 }).catch(() => {})
+    } else if (await box.isVisible().catch(() => false)) {
+      if (typeof box.check === 'function') await box.check({ timeout: 5000, force: true }).catch(() => {})
+      else await box.click({ timeout: 5000 }).catch(() => {})
+    }
+  }
+  if (mode !== 'register' || typeof page.evaluate !== 'function' || typeof box.isChecked !== 'function') return
+  if (!(await box.isChecked().catch(() => false))) throw new Error('kotak persetujuan Privacy Policy tidak bisa dicentang')
+}
+
 async function enterEmail(page) {
-  const email = page.locator(sel.login).first()
-  if (await email.isVisible().catch(() => false)) await email.click({ timeout: 5000 }).catch(() => {})
+  await openAuthDialog(page)
   await typeInto(page, sel.email, ctxEnterprise(), 'email')
 }
 
@@ -216,24 +287,30 @@ async function openLogin(ctx) {
   ctx.session.account = 'login'
   await ctx.reply('Membuka halaman login di VPS. Progress juga terlihat di terminal.')
   terminalProgress(1, 'Chromium persisten dijalankan')
-  login.context = trackBrowser(await chromium.launchPersistentContext(login.dir, { headless: true, viewport: { width: 1000, height: 760 } }))
+  // Sebelumnya folder sesi dibaca dari login.dir yang tidak pernah diisi, sehingga
+  // launchPersistentContext gagal dengan "The 'path' argument must be of type string".
+  const dir = login.dir || ctx.session.dir
+  if (!dir) throw new Error('folder sesi browser belum disiapkan')
+  login.dir = dir
+  // Viewport desktop: di bawah ~1100px navigasi idea.ai menyusut jadi menu dan
+  // tombol "Log in" tidak terlihat sehingga modal auth tidak pernah terbuka.
+  login.context = trackBrowser(await chromium.launchPersistentContext(dir, { headless: true, viewport: { width: 1440, height: 900 } }))
   const page = login.context.pages()[0] || await login.context.newPage()
   login.page = page
   page.on('crash', () => say('page crash'))
   const response = await page.goto(loginUrl.href, { waitUntil: 'domcontentloaded', timeout: 30000 })
   if (!response?.ok()) throw new Error('halaman login tidak merespons normal')
-  terminalProgress(2, 'Halaman login terbuka')
-  if (DEBUG) await sendShot(ctx, 'Debug · halaman login')
+  terminalProgress(2, 'Beranda terbuka, mencari tombol Log in')
+  if (DEBUG) await sendShot(ctx, 'Debug · beranda')
+  await openAuthDialog(page)
+  await applyMode(page, login.mode)
+  terminalProgress(3, 'Modal auth terbuka, mengisi email')
+  login.messageId = (await ctx.reply(loginText('open'), formKeyboard(login.mode))).message_id
   await enterEmail(page)
-  terminalProgress(3, 'Email terisi, password menunggu')
-  login.messageId = (await ctx.reply(loginText(), formKeyboard())).message_id
-  if (!(await page.locator(sel.password).first().isVisible().catch(() => false))) {
-    try { await page.locator(sel.login).first().click({ timeout: 3000 }) } catch {}
-    await pick(page, sel.password, 'password')
-  }
   await enterPassword(page)
+  await agreeTerms(page, login.mode)
   terminalProgress(4, 'Email dan password terisi, siap dikirim')
-  await ctx.telegram.editMessageText(ctx.chat.id, login.messageId, undefined, loginText(), formKeyboard())
+  await ctx.telegram.editMessageText(ctx.chat.id, login.messageId, undefined, loginText('filled'), formKeyboard(login.mode))
 }
 
 function loginText(stage = ctxSession.login?.step) {
@@ -251,12 +328,18 @@ function loginText(stage = ctxSession.login?.step) {
     otp: 'Kirim kode OTP dari email sebagai angka. Kode berlaku sampai 10 menit.',
     check: 'Jangan tutup chat.'
   }
-  return '🔐 ' + (lines[stage] || lines.open) + '\n' + (tail[stage] || tail.open)
+  return '🔐 ' + (lines[stage] || lines.open) + '\n' + (tail[stage] || tail.open) + '\nMode: ' + modeLabel() + '.'
 }
 
-function formKeyboard() {
+function modeLabel(mode = ctxSession.login?.mode || AUTH_MODE) {
+  return mode === 'register' ? 'Daftar akun baru' : 'Masuk akun lama'
+}
+
+function formKeyboard(mode = ctxSession.login?.mode || AUTH_MODE) {
+  const mark = current => (current === mode ? '● ' : '○ ')
   return Markup.inlineKeyboard([
-    [Markup.button.callback('Login + Daftar', 'account_submit')],
+    [Markup.button.callback(mark('login') + 'Masuk', 'account_mode_login'), Markup.button.callback(mark('register') + 'Daftar', 'account_mode_register')],
+    [Markup.button.callback('Kirim form', 'account_submit')],
     [Markup.button.callback('Coba isi ulang', 'account_refill')],
     [Markup.button.callback('Batal', 'account_cancel')]
   ])
@@ -285,9 +368,19 @@ async function closeLogin(ctx) {
   ctx.session.login = null
 }
 
-async function notLoggedIn(page) {
-  // Password field still on screen means the form is back, so do not claim success.
-  return page.locator(sel.password).first().isVisible().catch(() => false)
+// Situs tidak berpindah URL setelah form dikirim; modal auth hanya hilang bila berhasil.
+async function signedIn(page) {
+  if (typeof page.evaluate !== 'function') return null
+  return page.evaluate(s => {
+    if (document.querySelector(s.dialog)) return false
+    return !document.querySelector(s.email)
+  }, { dialog: sel.dialog, email: sel.email }).catch(() => null)
+}
+
+// Pesan kesalahan situs tampil di paragraf modal, bukan di elemen role=alert.
+async function authNotice(page) {
+  if (typeof page.evaluate !== 'function') return ''
+  return page.evaluate(s => [...document.querySelectorAll(s)].map(p => (p.textContent || '').trim()).filter(Boolean).join(' | ').slice(0, 300), sel.notice).catch(() => '')
 }
 
 async function checkOutcome(ctx, page) {
@@ -299,30 +392,36 @@ async function checkOutcome(ctx, page) {
     ctx.session.login.deadline = Date.now() + OTP_TIMEOUT
     return 'otp'
   }
-  if (urlChanged(page) && !(await notLoggedIn(page))) return success(ctx)
-  return 'tetap'
-}
-
-function urlChanged(page) {
-  try {
-    const now = new URL(page.url())
-    if (process.env.IDEA_AUTH_PATH && !now.pathname.includes(process.env.IDEA_AUTH_PATH.replace(/^\//, ''))) return false
-    return now.pathname !== loginUrl.pathname
-  } catch {
-    return false
+  const notice = await authNotice(page)
+  if (notice && AUTH_ERROR_RE.test(notice)) {
+    ctx.session.login.step = 'error'
+    ctx.session.login.notice = notice
+    ctx.session.account = 'manual'
+    terminalProgress(4, 'Situs menolak form', 'failed')
+    await sendShot(ctx, '❌ Situs menolak form: ' + notice, Markup.inlineKeyboard([
+      [Markup.button.callback('Coba isi ulang', 'account_refill')],
+      [Markup.button.callback('Batal', 'account_cancel')]
+    ]))
+    return 'error'
   }
+  if (await signedIn(page) === true) {
+    await success(ctx)
+    return 'success'
+  }
+  return 'tetap'
 }
 
 async function submitForm(ctx) {
   const login = ctx.session.login
   login.step = 'submit'
   await ctx.telegram.editMessageText(ctx.chat.id, login.messageId, undefined, loginText('submit'), formKeyboard()).catch(() => {})
+  await agreeTerms(login.page, login.mode)
   await submit(login.page)
   await login.page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {})
   await new Promise(resolve => setTimeout(resolve, 1500))
   login.step = 'check'
   const outcome = await checkOutcome(ctx, login.page)
-  if (outcome === 'otp') return
+  if (outcome === 'otp' || outcome === 'error' || outcome === 'success') return
   if (outcome === 'tetap') {
     login.step = 'manual'
     ctx.session.account = 'manual'
@@ -354,6 +453,7 @@ async function sendOtp(ctx, code) {
     login.attempt += 1
     return
   }
+  if (outcome === 'error' || outcome === 'success') return
   if (outcome === 'tetap') {
     login.attempt += 1
     if (login.attempt >= OTP_MAX) {
@@ -461,16 +561,43 @@ bot.action('account_refill', async ctx => {
     login.step = 'open'
     ctx.session.account = 'login'
     await login.page.goto(loginUrl.href, { waitUntil: 'domcontentloaded', timeout: 30000 })
+    await openAuthDialog(login.page)
+    await applyMode(login.page, login.mode)
     await enterEmail(login.page)
     await enterPassword(login.page)
+    await agreeTerms(login.page, login.mode)
     login.step = 'filled'
     await ctx.telegram.editMessageText(ctx.chat.id, login.messageId, undefined, loginText('filled'), formKeyboard()).catch(() => {})
-    return sendShot(ctx, '🔁 Form diisi ulang. Tekan Login + Daftar.', formKeyboard())
+    return sendShot(ctx, '🔁 Form diisi ulang (mode ' + modeLabel() + '). Tekan Kirim form.', formKeyboard())
   } catch (error) {
     say(String(error))
     return sendShot(ctx, '❌ Isi ulang gagal: ' + String(error.message || error).slice(0, 120), formKeyboard())
   }
 })
+
+// Ganti mode tanpa mengulang Set Akun: modal berganti ke form Masuk atau Daftar.
+for (const mode of ['login', 'register']) {
+  bot.action('account_mode_' + mode, async ctx => {
+    if (ctx.chat?.type !== 'private') return ctx.answerCbQuery()
+    const login = ctx.session.login
+    if (!login) return ctx.answerCbQuery('Tidak ada penautan berjalan.')
+    if (login.step === 'submit') return ctx.answerCbQuery('Tunggu proses berjalan.')
+    await ctx.answerCbQuery()
+    try {
+      login.mode = mode
+      login.step = 'filled'
+      await applyMode(login.page, mode)
+      await enterEmail(login.page)
+      await enterPassword(login.page)
+      await agreeTerms(login.page, mode)
+      await ctx.telegram.editMessageText(ctx.chat.id, login.messageId, undefined, loginText('filled'), formKeyboard()).catch(() => {})
+      return sendShot(ctx, '🔀 Mode diganti ke ' + modeLabel(mode) + '. Tekan Kirim form.', formKeyboard())
+    } catch (error) {
+      say(String(error))
+      return sendShot(ctx, '❌ Ganti mode gagal: ' + String(error.message || error).slice(0, 120), formKeyboard())
+    }
+  })
+}
 
 bot.action('account_resend', async ctx => {
   if (ctx.chat?.type !== 'private') return ctx.answerCbQuery()
@@ -479,7 +606,7 @@ bot.action('account_resend', async ctx => {
   await ctx.answerCbQuery()
   login.attempt = 0
   ctx.session.account = 'otp'
-  return ctx.reply('Isi lewat tombol: tekan Login + Daftar untuk meminta kode baru.', formKeyboard())
+  return ctx.reply('Tekan Kirim form untuk meminta kode baru.', formKeyboard())
 })
 
 bot.action('account_done', async ctx => {
@@ -518,7 +645,7 @@ bot.on('text', async ctx => {
   await ctx.deleteMessage().catch(() => {})
   ctx.session.email = email
   ctx.session.dir = '.sessions/' + ctx.chat.id
-  ctx.session.login = { email, password, step: 'open', attempt: 0, deadline: 0 }
+  ctx.session.login = { email, password, mode: AUTH_MODE, dir: ctx.session.dir, chatId: ctx.chat.id, step: 'open', attempt: 0, deadline: 0 }
   ctxSession = ctx.session
   const fs = await import('node:fs/promises')
   await fs.mkdir(ctx.session.dir, { recursive: true })
@@ -547,8 +674,10 @@ const otpTimer = setInterval(async () => {
 
 function activeLogins() {
   const list = []
-  if (ctxSession?.login && ctxSession.login.step === 'otp') {
-    list.push({ ...ctxSession.login, ctx: { reply: (...a) => bot.telegram.sendMessage(ctxSession.chatId || ctxSession.from?.id, ...a) } })
+  // chatId disimpan di data login: ctx.session sendiri tidak punya field chatId,
+  // sehingga pengingat kedaluwarsa OTP dulu dikirim ke tujuan undefined.
+  if (ctxSession?.login && ctxSession.login.step === 'otp' && ctxSession.login.chatId) {
+    list.push({ ...ctxSession.login, ctx: { reply: (...a) => bot.telegram.sendMessage(ctxSession.login.chatId, ...a) } })
   }
   return list
 }
