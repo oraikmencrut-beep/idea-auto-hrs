@@ -34,6 +34,13 @@ const buttons = Markup.inlineKeyboard([
   [Markup.button.callback('Cek ulang', 'check')]
 ])
 let busy = false
+// Browser/context yang sedang terbuka, ditutup lagi saat proses dihentikan.
+const openBrowsers = new Set()
+function trackBrowser(browser) {
+  openBrowsers.add(browser)
+  for (const event of ['disconnected', 'close']) browser.on(event, () => openBrowsers.delete(browser))
+  return browser
+}
 
 function terminalProgress(step, label, state = 'running') {
   const bar = '■'.repeat(step) + '·'.repeat(4 - step)
@@ -87,7 +94,7 @@ async function checkTrial(ctx) {
   }
   try {
     await stage(1, 'Menjalankan Chromium')
-    browser = await chromium.launch()
+    browser = trackBrowser(await chromium.launch())
     page = await browser.newPage({ viewport: { width: 1100, height: 820 } })
     await stage(2, 'Membuka halaman Idea.ai')
     const response = await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 25000 })
@@ -209,7 +216,7 @@ async function openLogin(ctx) {
   ctx.session.account = 'login'
   await ctx.reply('Membuka halaman login di VPS. Progress juga terlihat di terminal.')
   terminalProgress(1, 'Chromium persisten dijalankan')
-  login.context = await chromium.launchPersistentContext(login.dir, { headless: true, viewport: { width: 1000, height: 760 } })
+  login.context = trackBrowser(await chromium.launchPersistentContext(login.dir, { headless: true, viewport: { width: 1000, height: 760 } }))
   const page = login.context.pages()[0] || await login.context.newPage()
   login.page = page
   page.on('crash', () => say('page crash'))
@@ -524,7 +531,7 @@ bot.on('text', async ctx => {
   })
 })
 
-setInterval(async () => {
+const otpTimer = setInterval(async () => {
   for (const login of activeLogins()) {
     if (login.step !== 'otp' || !login.deadline) continue
     if (Date.now() < login.deadline) continue
@@ -544,4 +551,40 @@ function activeLogins() {
     list.push({ ...ctxSession.login, ctx: { reply: (...a) => bot.telegram.sendMessage(ctxSession.chatId || ctxSession.from?.id, ...a) } })
   }
   return list
+}
+
+// Pesan error Telegraf bisa memuat URL bot yang berisi token; jangan sampai masuk log VPS.
+function redactToken(message) {
+  const token = process.env.BOT_TOKEN || ''
+  let safe = String(message)
+  if (token) safe = safe.split(token).join('<BOT_TOKEN>')
+  return safe.replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot<disembunyikan>')
+}
+
+// Kesalahan handler tidak boleh mematikan proses, cukup dicatat di log VPS.
+bot.catch(error => {
+  console.error('Gagal menangani permintaan Telegram: ' + redactToken(error?.message || error))
+})
+
+let stopping = false
+async function shutdown(signal) {
+  if (stopping) return
+  stopping = true
+  console.log('\nMenerima ' + signal + '. Menutup bot dan browser…')
+  clearInterval(otpTimer)
+  try { bot.stop(signal) } catch {}
+  await Promise.all([...openBrowsers].map(browser => browser.close().catch(() => {})))
+  openBrowsers.clear()
+  console.log('Bot berhenti.')
+  process.exit(0)
+}
+
+for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { shutdown(signal) })
+
+try {
+  await bot.launch()
+  console.log('HRS Idea Auto aktif. Kirim /start lewat chat pribadi bot.')
+} catch (error) {
+  console.error('Gagal menjalankan bot Telegram: ' + redactToken(error?.message || error))
+  process.exit(1)
 }
