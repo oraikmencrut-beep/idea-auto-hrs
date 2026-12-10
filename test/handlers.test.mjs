@@ -1,0 +1,363 @@
+// Handler dan alur kritis bot.js diuji dengan stub telegraf/playwright.
+// Stub ditulis ke folder sementara saat test berjalan lalu dihapus, jadi tidak ada file tambahan di repo.
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, writeFileSync, copyFileSync, rmSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
+import assert from 'node:assert/strict'
+import test, { after } from 'node:test'
+
+const REPO = dirname(dirname(fileURLToPath(import.meta.url)))
+const WORK = mkdtempSync(join(tmpdir(), 'hrs-handlers-'))
+const TOKEN = '999888:dummy-token-uji'
+
+copyFileSync(join(REPO, 'bot.js'), join(WORK, 'bot.js'))
+writeFileSync(join(WORK, 'package.json'), JSON.stringify({ name: 'hrs-handlers-run', private: true, type: 'module' }))
+writeFileSync(join(WORK, 'hooks.mjs'), `
+import { registerHooks } from 'node:module'
+import { pathToFileURL } from 'node:url'
+const map = {
+  telegraf: pathToFileURL(${JSON.stringify(join(WORK, 'telegraf.mjs'))}).href,
+  playwright: pathToFileURL(${JSON.stringify(join(WORK, 'playwright.mjs'))}).href
+}
+registerHooks({
+  resolve(spec, ctx, next) {
+    if (map[spec]) return { url: map[spec], shortCircuit: true }
+    return next(spec, ctx)
+  }
+})
+`)
+
+writeFileSync(join(WORK, 'telegraf.mjs'), `
+export const Markup = {
+  keyboard: rows => ({ reply_markup: { keyboard: rows, resize_keyboard: true }, resize() { return this } }),
+  inlineKeyboard: rows => ({ reply_markup: { inline_keyboard: rows }, resize() { return this } }),
+  button: { url: (t, u) => ({ text: t, url: u }), callback: (t, d) => ({ text: t, callback_data: d }) }
+}
+export const session = () => (ctx, next) => { ctx.session ??= {}; return next() }
+
+export class Telegraf {
+  constructor() {
+    this.telegram = {
+      sendMessage: async () => ({ message_id: 1 }),
+      editMessageText: async () => true,
+      editMessageMedia: async () => true,
+      getMe: async () => ({ id: 1, username: 'stub' })
+    }
+    this.registry = { start: [], command: new Map(), hears: new Map(), action: new Map(), on: new Map() }
+    globalThis.__captured = this
+  }
+  use() { return this }
+  start(fn) { this.registry.start.push(fn); return this }
+  command(name, fn) { this.registry.command.set(name, fn); return this }
+  hears(text, fn) { this.registry.hears.set(text, fn); return this }
+  action(data, fn) { this.registry.action.set(data, fn); return this }
+  on(event, fn) { this.registry.on.set(event, fn); return this }
+  catch(fn) { this._catch = fn; return this }
+  launch() { return Promise.resolve() }
+  stop() { return this }
+}
+`)
+
+writeFileSync(join(WORK, 'playwright.mjs'), `
+const visible = s => {
+  const list = (process.env.STUB_VISIBLE || '').split(',').filter(Boolean)
+  const kind = /one-time-code|otp|code i|inputmode=numeric/.test(s) ? 'otp'
+    : /type=password/.test(s) ? 'password'
+    : /type=submit/.test(s) ? 'submit'
+    : /type=email/.test(s) ? 'email'
+    : /emasuk|login|sign/i.test(s) ? 'login' : 'other'
+  return list.includes(kind)
+}
+
+function locator(selector, page) {
+  const self = {
+    first: () => self,
+    isVisible: async () => visible(selector) && !(page.submitted && /one-time-code|otp|code i|inputmode=numeric/.test(selector)),
+    click: async () => { if (/type=submit/.test(selector)) page.submitted = true; return true },
+    fill: async () => true,
+    type: async () => true,
+    press: async () => true,
+    waitFor: () => new Promise(() => {})
+  }
+  return self
+}
+
+class FakePage {
+  constructor() { this.submitted = false }
+  url() { return process.env.STUB_URL || 'https://www.idea.ai/' }
+  on() {}
+  async goto() { return { ok: () => true, status: () => 200 } }
+  locator(selector) { return locator(selector, this) }
+  getByText() { return locator('text', this) }
+  async waitForLoadState() {}
+  async waitForTimeout() {}
+  async screenshot() { return Buffer.from('png-stub') }
+}
+
+class FakeBrowser {
+  constructor() { this.handlers = {} }
+  on(ev, fn) { this.handlers[ev] = fn; return this }
+  pages() { return [] }
+  async newPage() { return new FakePage() }
+  async close() { return true }
+}
+
+export const chromium = {
+  async launch() { return new FakeBrowser() },
+  async launchPersistentContext() { return new FakeBrowser() }
+}
+`)
+
+writeFileSync(join(WORK, 'runner.mjs'), `
+import assert from 'node:assert/strict'
+
+const realSetInterval = globalThis.setInterval
+const timers = []
+globalThis.setInterval = (fn, ms) => { const h = realSetInterval(fn, ms); timers.push(h); return h }
+
+await import('./bot.js')
+const bot = globalThis.__captured
+const results = []
+
+function makeCtx(session, extra = {}) {
+  const replies = []
+  return {
+    chat: extra.chat || { id: 12345, type: 'private' },
+    from: { id: 12345 },
+    message: { text: extra.text, message_id: 1 },
+    callbackQuery: { message: { message_id: 1 } },
+    session,
+    replies,
+    reply: async (text) => { replies.push(String(text)); return { message_id: 1 } },
+    replyWithPhoto: async (photo, options = {}) => { replies.push(String(options.caption || '')); return { message_id: 1 } },
+    answerCbQuery: async () => true,
+    deleteMessage: async () => true,
+    telegram: bot.telegram
+  }
+}
+
+function visible(value) { process.env.STUB_VISIBLE = value }
+const last = ctx => ctx.replies[ctx.replies.length - 1] || ''
+const session = overrides => ({ card: false, account: false, login: null, ...overrides })
+
+async function scenario(name, run) {
+  try {
+    await run()
+    results.push({ name, ok: true })
+  } catch (error) {
+    results.push({ name, ok: false, detail: String(error.message || error) })
+  }
+}
+
+await scenario('/start di chat pribadi menampilkan menu 0/2', async () => {
+  const ctx = makeCtx(session())
+  await bot.registry.start[0](ctx)
+  assert.match(last(ctx), /Persiapan 0\\/2/)
+  assert.match(last(ctx), /⬜ VCC siap/)
+  assert.match(last(ctx), /Konfirmasi kedua tahap dulu/)
+})
+
+await scenario('/start di grup meminta chat pribadi', async () => {
+  const ctx = makeCtx(session(), { chat: { id: -100, type: 'group' } })
+  await bot.registry.start[0](ctx)
+  assert.equal(last(ctx), 'Buka bot di chat pribadi.')
+})
+
+await scenario('/status menampilkan kondisi awal', async () => {
+  const ctx = makeCtx(session())
+  await bot.registry.command.get('status')(ctx)
+  assert.match(last(ctx), /Status akun: ⬜ Email disetel/)
+  assert.match(last(ctx), /Email: belum diisi/)
+  assert.match(last(ctx), /VCC: ⬜ belum/)
+  assert.match(last(ctx), /Browser VPS bebas/)
+})
+
+await scenario('/status di grup tidak membalas', async () => {
+  const ctx = makeCtx(session(), { chat: { id: -100, type: 'group' } })
+  await bot.registry.command.get('status')(ctx)
+  assert.equal(ctx.replies.length, 0)
+})
+
+await scenario('ready_card menandai VCC siap dan menu jadi 1/2', async () => {
+  const state = session()
+  const ctx = makeCtx(state)
+  await bot.registry.action.get('ready_card')(ctx)
+  assert.equal(state.card, true)
+  assert.match(last(ctx), /Persiapan 1\\/2/)
+  assert.match(last(ctx), /✅ VCC siap/)
+})
+
+await scenario('Set VCC menawarkan konfirmasi kartu', async () => {
+  const ctx = makeCtx(session())
+  await bot.registry.hears.get('Set VCC')(ctx)
+  assert.match(last(ctx), /kartu untuk diisi langsung di checkout resmi/)
+})
+
+await scenario('Set Akun meminta format email|password', async () => {
+  const state = session()
+  const ctx = makeCtx(state)
+  await bot.registry.hears.get('Set Akun')(ctx)
+  assert.match(last(ctx), /Format: email\\|password/)
+  assert.equal(state.accountSetup.stage, 'askEmail')
+})
+
+await scenario('email tanpa sandi ditolak', async () => {
+  const state = session({ accountSetup: { stage: 'askEmail' } })
+  const ctx = makeCtx(state, { text: 'nama@example.com' })
+  await bot.registry.on.get('text')(ctx)
+  assert.match(last(ctx), /Format: email\\|password/)
+  assert.equal(state.login, null)
+})
+
+await scenario('teks bukan email ditolak', async () => {
+  const state = session({ accountSetup: { stage: 'askEmail' } })
+  const ctx = makeCtx(state, { text: 'bukan-email|rahasia123' })
+  await bot.registry.on.get('text')(ctx)
+  assert.match(last(ctx), /Format: email\\|password/)
+  assert.equal(state.login, null)
+})
+
+const state = session()
+const ctx = makeCtx(state)
+
+await scenario('jalur kritis: Set Akun -> email|password mengisi form login', async () => {
+  visible('email,password')
+  await bot.registry.hears.get('Set Akun')(ctx)
+  ctx.message = { text: 'nama@example.com|rahasia123', message_id: 1 }
+  await bot.registry.on.get('text')(ctx)
+  assert.equal(state.email, 'nama@example.com')
+  assert.equal(state.login?.email, 'nama@example.com')
+  assert.equal(state.account, 'login')
+  assert.ok(ctx.replies.some(r => r.includes('Membuka halaman login di VPS')))
+  assert.ok(ctx.replies.some(r => r.includes('🔐 Login dari VPS')))
+})
+
+await scenario('jalur kritis: Login + Daftar -> situs meminta OTP', async () => {
+  visible('otp')
+  const before = Date.now()
+  await bot.registry.action.get('account_submit')(ctx)
+  assert.equal(state.account, 'otp')
+  assert.equal(state.login.step, 'otp')
+  assert.ok(state.login.deadline >= before + 9 * 60_000)
+  assert.ok(ctx.replies.some(r => r.includes('Situs meminta verifikasi OTP')))
+})
+
+await scenario('OTP 3 digit ditolak (batas bawah)', async () => {
+  const before = ctx.replies.length
+  ctx.message = { text: '123', message_id: 1 }
+  await bot.registry.on.get('text')(ctx)
+  assert.equal(last(ctx), 'Kirim kode sebagai angka saja, 4–8 digit.')
+  assert.equal(ctx.replies.length, before + 1)
+})
+
+await scenario('OTP 9 digit ditolak (batas atas)', async () => {
+  ctx.message = { text: '123456789', message_id: 1 }
+  await bot.registry.on.get('text')(ctx)
+  assert.equal(last(ctx), 'Kirim kode sebagai angka saja, 4–8 digit.')
+})
+
+await scenario('OTP bukan angka ditolak', async () => {
+  ctx.message = { text: '12ab', message_id: 1 }
+  await bot.registry.on.get('text')(ctx)
+  assert.equal(last(ctx), 'Kirim kode sebagai angka saja, 4–8 digit.')
+})
+
+await scenario('OTP 4 digit diterima dan percobaan dihitung', async () => {
+  visible('otp,submit')
+  ctx.message = { text: '1234', message_id: 1 }
+  await bot.registry.on.get('text')(ctx)
+  assert.ok(ctx.replies.some(r => r.includes('Mengirim OTP 1/3')))
+  assert.equal(state.login.attempt, 1)
+  assert.match(last(ctx), /❌ OTP belum diterima \\(1\\/3\\)/)
+})
+
+await scenario('/batal menutup penautan yang berjalan', async () => {
+  await bot.registry.command.get('batal')(ctx)
+  assert.equal(state.login, null)
+  assert.match(last(ctx), /Penautan dibatalkan\\. Sesi VPS akun ini tetap tersimpan/)
+})
+
+await scenario('/batal tanpa penautan memberi info', async () => {
+  const idle = makeCtx(session())
+  await bot.registry.command.get('batal')(idle)
+  assert.equal(last(idle), 'Tidak ada penautan akun yang berjalan.')
+})
+
+await scenario('/lepaskan mengosongkan email akun', async () => {
+  const leave = makeCtx(session({ email: 'nama@example.com', dir: '.sessions/12345', account: 'manual' }))
+  await bot.registry.command.get('lepaskan')(leave)
+  assert.equal(leave.session.email, null)
+  assert.equal(leave.session.account, false)
+  assert.equal(last(leave), 'Sesi VPS akun ini dilepas.')
+})
+
+for (const timer of timers) clearInterval(timer)
+for (const line of results) console.log('RESULT ' + JSON.stringify(line))
+process.exit(0)
+`)
+
+writeFileSync(join(WORK, 'start.mjs'), `
+await import('./bot.js')
+console.log('STARTED')
+process.exit(0)
+`)
+
+after(() => rmSync(WORK, { recursive: true, force: true }))
+
+function spawn(file, env = {}) {
+  const out = spawnSync('node', ['--import', join(WORK, 'hooks.mjs'), join(WORK, file)], {
+    cwd: WORK,
+    env: { ...process.env, BOT_TOKEN: TOKEN, ...env },
+    encoding: 'utf8',
+    timeout: 60000
+  })
+  return { status: out.status, out: (out.stdout || '') + (out.stderr || '') }
+}
+
+const run = spawn('runner.mjs')
+const results = new Map(
+  run.out.split('\n')
+    .filter(line => line.startsWith('RESULT '))
+    .map(line => { const r = JSON.parse(line.slice(7)); return [r.name, r] })
+)
+
+for (const name of [...results.keys()]) {
+  test(name, () => {
+    const result = results.get(name)
+    assert.ok(result, 'skenario tidak dijalankan:\n' + run.out)
+    assert.ok(result.ok, result.detail)
+  })
+}
+
+test('seluruh skenario handler selesai tanpa error', () => {
+  assert.equal(run.status, 0, run.out)
+  assert.equal(results.size, 18, 'jumlah skenario berubah:\n' + run.out)
+})
+
+// Batas keamanan URL: hanya HTTPS resmi idea.ai yang diterima.
+for (const [label, env, expected] of [
+  ['IDEA_TRIAL_URL http ditolak', { IDEA_TRIAL_URL: 'http://www.idea.ai/' }, /IDEA_TRIAL_URL harus berupa URL HTTPS resmi Idea\.ai/],
+  ['IDEA_TRIAL_URL domain tiruan ditolak', { IDEA_TRIAL_URL: 'https://idea.ai.evil.example/' }, /IDEA_TRIAL_URL harus berupa URL HTTPS resmi Idea\.ai/],
+  ['IDEA_LOGIN_URL domain lain ditolak', { IDEA_LOGIN_URL: 'https://evil.example/masuk' }, /IDEA_LOGIN_URL harus berupa URL HTTPS resmi Idea\.ai/],
+  ['IDEA_LOGIN_URL dengan port ditolak', { IDEA_LOGIN_URL: 'https://www.idea.ai:8443/masuk' }, /IDEA_LOGIN_URL harus berupa URL HTTPS resmi Idea\.ai/]
+]) {
+  test(label, () => {
+    const result = spawn('start.mjs', env)
+    assert.notEqual(result.status, 0, result.out)
+    assert.match(result.out, expected)
+  })
+}
+
+test('IDEA_LOGIN_URL resmi diterima', () => {
+  const result = spawn('start.mjs', { IDEA_LOGIN_URL: 'https://www.idea.ai/masuk' })
+  assert.equal(result.status, 0, result.out)
+  assert.match(result.out, /STARTED/)
+})
+
+test('BOT_TOKEN kosong menghentikan startup', () => {
+  const result = spawn('start.mjs', { BOT_TOKEN: '' })
+  assert.notEqual(result.status, 0, result.out)
+  assert.match(result.out, /Isi BOT_TOKEN di \.env/)
+})
