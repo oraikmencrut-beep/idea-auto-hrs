@@ -162,6 +162,13 @@ function visible(value) { process.env.STUB_VISIBLE = value }
 const last = ctx => ctx.replies[ctx.replies.length - 1] || ''
 const session = overrides => ({ card: false, account: false, login: null, ...overrides })
 
+// Fingerprint disimpan di data/fingerprint-<chatId>.json (cwd test = WORK).
+async function loadFp(ctx) {
+  const fs = await import('node:fs/promises')
+  const raw = await fs.readFile('data/fingerprint-' + ctx.chat.id + '.json', 'utf8')
+  return JSON.parse(raw)
+}
+
 async function scenario(name, run) {
   try {
     await run()
@@ -390,6 +397,63 @@ await scenario('modal tertutup setelah kirim dianggap berhasil login', async () 
   assert.ok(link.replies.some(r => r.includes('Berhasil login ke akun akun.uji@example.com')), link.replies.join(' / '))
 })
 
+await scenario('fingerprint: tombol menampilkan zona waktu dan proxy aktif', async () => {
+  const fp = session()
+  const link = makeCtx(fp)
+  await bot.registry.hears.get('🧬 Fingerprint')(link)
+  const text = last(link)
+  assert.match(text, /Fingerprint/)
+  assert.match(text, /Zona waktu: /)
+  assert.match(text, /Proxy: tanpa proxy/)
+})
+
+await scenario('fingerprint: zona waktu valid disimpan, yang salah ditolak', async () => {
+  const fp = session()
+  const link = makeCtx(fp)
+  await bot.registry.action.get('fp_tz')(link)
+  assert.equal(fp.fpSetup, 'tz')
+  link.message = { text: 'Bukan/Zona', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  assert.match(last(link), /tidak dikenal/)
+  assert.equal(fp.fpSetup, 'tz')
+  link.message = { text: 'Asia/Jakarta', message_id: 2 }
+  await bot.registry.on.get('text')(link)
+  assert.equal(fp.fpSetup, null)
+  assert.equal((await loadFp(link)).tz, 'Asia/Jakarta')
+})
+
+await scenario('fingerprint: proxy valid disimpan, baris rusak diabaikan', async () => {
+  const fp = session()
+  const link = makeCtx(fp)
+  await bot.registry.action.get('fp_proxy')(link)
+  link.message = { text: 'http://user:rahasia@1.2.3.4:8080\\nbukan-proxy\\nsocks5://5.6.7.8:1080', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  const saved = await loadFp(link)
+  assert.equal(saved.proxies.length, 2)
+  assert.equal(saved.proxies[0].server, 'http://1.2.3.4:8080')
+  assert.equal(saved.proxies[0].username, 'user')
+  assert.equal(saved.proxies[1].server, 'socks5://5.6.7.8:1080')
+})
+
+await scenario('rotasi proxy otomatis saat situs menandai browser sebagai bot', async () => {
+  const fp = session()
+  const link = makeCtx(fp)
+  await bot.registry.action.get('fp_proxy')(link)
+  link.message = { text: 'http://1.1.1.1:8080\\nhttp://2.2.2.2:8080', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  visible('email,password')
+  await bot.registry.hears.get('Set Akun')(link)
+  link.message = { text: 'akun.uji@example.com|rahasia123', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  visible('email,password,submit')
+  process.env.STUB_NOTICE = 'We could not verify that you are human. Please try again.'
+  await bot.registry.action.get('account_submit')(link)
+  delete process.env.STUB_NOTICE
+  assert.equal((await loadFp(link)).active, 1)
+  assert.ok(fp.login.retries >= 1)
+  assert.ok(link.replies.some(r => r.includes('Browser terdeteksi situs. Proxy diganti ke #2/2')), link.replies.join(' / '))
+})
+
 for (const timer of timers) clearInterval(timer)
 for (const line of results) console.log('RESULT ' + JSON.stringify(line))
 process.exit(0)
@@ -430,7 +494,7 @@ for (const name of [...results.keys()]) {
 
 test('seluruh skenario handler selesai tanpa error', () => {
   assert.equal(run.status, 0, run.out)
-  assert.equal(results.size, 23, 'jumlah skenario berubah:\n' + run.out)
+  assert.equal(results.size, 27, 'jumlah skenario berubah:\n' + run.out)
 })
 
 // Batas keamanan URL: hanya HTTPS resmi idea.ai yang diterima.

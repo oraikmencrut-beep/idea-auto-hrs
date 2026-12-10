@@ -145,7 +145,7 @@ async function checkTrial(ctx) {
     try { await browser?.close() } finally { busy = false }
   }
 }
-const menu = Markup.keyboard([['Set VCC', 'Set Akun'], ['▶️ Mulai Proses']]).resize()
+const menu = Markup.keyboard([['Set VCC', 'Set Akun'], ['🧬 Fingerprint'], ['▶️ Mulai Proses']]).resize()
 bot.use(session({ defaultSession: () => ({ card: false, account: false, login: null }) }))
 
 const ACCOUNT_LABEL = {
@@ -289,17 +289,95 @@ async function shot(page) {
   return page.screenshot({ timeout: 6000 }).catch(() => null)
 }
 
+// ── Fingerprint: zona waktu + daftar proxy, tersimpan per chat ───────────────
+const FP_DIR = 'data'
+const FP_DEFAULT = { tz: process.env.IDEA_BROWSER_TZ || 'Europe/Berlin', proxies: [], active: 0 }
+const fpPath = chatId => FP_DIR + '/fingerprint-' + chatId + '.json'
+
+function validTimeZone(tz) {
+  try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return true } catch { return false }
+}
+
+// Menerima host:port, http(s)://, socks4/5://, dengan atau tanpa user:sandi@.
+function parseProxy(line) {
+  const text = String(line || '').trim()
+  if (!text) return null
+  try {
+    const url = new URL(text.includes('://') ? text : 'http://' + text)
+    if (!['http:', 'https:', 'socks4:', 'socks5:'].includes(url.protocol)) return null
+    if (!url.hostname || !url.port) return null
+    return {
+      server: url.protocol + '//' + url.hostname + ':' + url.port,
+      username: url.username ? decodeURIComponent(url.username) : undefined,
+      password: url.password ? decodeURIComponent(url.password) : undefined,
+      label: url.hostname + ':' + url.port
+    }
+  } catch {
+    return null
+  }
+}
+
+async function loadFingerprint(chatId) {
+  const fs = await import('node:fs/promises')
+  const raw = await fs.readFile(fpPath(chatId), 'utf8').catch(() => '')
+  if (!raw) return { ...FP_DEFAULT, proxies: [] }
+  try {
+    const saved = JSON.parse(raw)
+    return {
+      tz: validTimeZone(saved.tz) ? saved.tz : FP_DEFAULT.tz,
+      proxies: Array.isArray(saved.proxies) ? saved.proxies.map(parseProxy).filter(Boolean) : [],
+      active: Number(saved.active) || 0
+    }
+  } catch {
+    return { ...FP_DEFAULT, proxies: [] }
+  }
+}
+
+async function saveFingerprint(chatId, fp) {
+  const fs = await import('node:fs/promises')
+  await fs.mkdir(FP_DIR, { recursive: true })
+  await fs.writeFile(fpPath(chatId), JSON.stringify({ tz: fp.tz, proxies: fp.proxies, active: fp.active }, null, 2))
+}
+
+async function fingerprint(ctx) {
+  if (!ctx.session.fp) ctx.session.fp = await loadFingerprint(ctx.chat.id)
+  return ctx.session.fp
+}
+
+function proxyOf(fp) {
+  const entry = fp?.proxies?.[fp.active]
+  if (!entry) return undefined
+  return { server: entry.server, username: entry.username, password: entry.password }
+}
+
+function fpText(fp) {
+  const proxied = fp.proxies.length ? fp.proxies[fp.active]?.label + ' (#' + (fp.active + 1) + '/' + fp.proxies.length + ')' : 'tanpa proxy'
+  return '🧬 Fingerprint\nZona waktu: ' + fp.tz + '\nProxy: ' + proxied
+}
+
+// Proxy berikutnya dipakai saat situs menandai browser sebagai bot.
+async function rotateProxy(ctx) {
+  const fp = await fingerprint(ctx)
+  if (fp.proxies.length < 2) return false
+  fp.active = (fp.active + 1) % fp.proxies.length
+  await saveFingerprint(ctx.chat.id, fp).catch(() => say('gagal menyimpan fingerprint'))
+  return true
+}
+
 // Channel "chromium" = headless baru dengan user agent wajar; kalau build-nya belum
 // terpasang di server, kembali ke headless shell bawaan supaya bot tetap jalan.
-async function launchBrowser(dir) {
+async function launchBrowser(dir, fp) {
+  const options = { ...LAUNCH_OPTIONS, timezoneId: fp?.tz || LAUNCH_OPTIONS.timezoneId }
+  const proxy = proxyOf(fp)
+  if (proxy) options.proxy = proxy
   if (BROWSER_CHANNEL) {
     try {
-      return await chromium.launchPersistentContext(dir, { ...LAUNCH_OPTIONS, channel: BROWSER_CHANNEL })
+      return await chromium.launchPersistentContext(dir, { ...options, channel: BROWSER_CHANNEL })
     } catch (error) {
       say('channel ' + BROWSER_CHANNEL + ' tidak tersedia (' + String(error.message || error).slice(0, 80) + '), memakai headless bawaan')
     }
   }
-  return chromium.launchPersistentContext(dir, LAUNCH_OPTIONS)
+  return chromium.launchPersistentContext(dir, options)
 }
 
 async function sendShot(ctx, caption, extra = {}) {
@@ -308,12 +386,10 @@ async function sendShot(ctx, caption, extra = {}) {
   return ctx.replyWithPhoto({ source: photo, filename: 'idea.png' }, { caption, ...extra })
 }
 
-async function openLogin(ctx) {
+// Membuka Chromium, beranda idea.ai, modal auth, dan mengisi email+sandi.
+// Dipakai awal Set Akun maupun saat mengulang dengan proxy berikutnya.
+async function startSession(ctx) {
   const login = ctx.session.login
-  login.step = 'open'
-  ctx.session.account = 'login'
-  await ctx.reply('Membuka halaman login di VPS. Progress juga terlihat di terminal.')
-  terminalProgress(1, 'Chromium persisten dijalankan')
   // Sebelumnya folder sesi dibaca dari login.dir yang tidak pernah diisi, sehingga
   // launchPersistentContext gagal dengan "The 'path' argument must be of type string".
   const dir = login.dir || ctx.session.dir
@@ -321,7 +397,8 @@ async function openLogin(ctx) {
   login.dir = dir
   // Viewport desktop: di bawah ~1100px navigasi idea.ai menyusut jadi menu dan
   // tombol "Log in" tidak terlihat sehingga modal auth tidak pernah terbuka.
-  login.context = trackBrowser(await launchBrowser(dir))
+  const fp = await fingerprint(ctx)
+  login.context = trackBrowser(await launchBrowser(dir, fp))
   const page = login.context.pages()[0] || await login.context.newPage()
   login.page = page
   page.on('crash', () => say('page crash'))
@@ -332,11 +409,20 @@ async function openLogin(ctx) {
   await openAuthDialog(page)
   await applyMode(page, login.mode)
   terminalProgress(3, 'Modal auth terbuka, mengisi email')
-  login.messageId = (await ctx.reply(loginText('open'), formKeyboard(login.mode))).message_id
   await enterEmail(page)
   await enterPassword(page)
   await agreeTerms(page, login.mode)
+}
+
+async function openLogin(ctx) {
+  const login = ctx.session.login
+  login.step = 'open'
+  ctx.session.account = 'login'
+  await ctx.reply('Membuka halaman login di VPS. Progress juga terlihat di terminal.')
+  terminalProgress(1, 'Chromium persisten dijalankan')
+  await startSession(ctx)
   terminalProgress(4, 'Email dan password terisi, siap dikirim')
+  login.messageId = (await ctx.reply(loginText('open'), formKeyboard(login.mode))).message_id
   await ctx.telegram.editMessageText(ctx.chat.id, login.messageId, undefined, loginText('filled'), formKeyboard(login.mode))
 }
 
@@ -421,13 +507,20 @@ async function checkOutcome(ctx, page) {
   }
   const notice = await authNotice(page)
   if (notice && AUTH_ERROR_RE.test(notice)) {
+    if (HUMAN_CHECK_RE.test(notice) && (ctx.session.login.retries || 0) < 3 && (await rotateProxy(ctx))) {
+      ctx.session.login.step = 'open'
+      ctx.session.login.notice = notice
+      terminalProgress(3, 'Browser terdeteksi, mengganti proxy', 'running')
+      await ctx.reply('🔁 Browser terdeteksi situs. Proxy diganti ke #' + (ctx.session.fp.active + 1) + '/' + ctx.session.fp.proxies.length + ' (' + ctx.session.fp.proxies[ctx.session.fp.active].label + '), lalu login diulang.')
+      return 'retry'
+    }
     ctx.session.login.step = 'error'
     ctx.session.login.notice = notice
     ctx.session.account = 'manual'
     terminalProgress(4, 'Situs menolak form', 'failed')
     const caption = HUMAN_CHECK_RE.test(notice)
       ? '🤖 Situs menolak karena pemeriksaan anti-bot, bukan karena email/sandi:\n' + notice +
-        '\nCoba tekan Kirim form sekali lagi (setelah beberapa menit), atau pakai mode Masuk bila akunnya sudah ada.'
+        '\nTambahkan proxy lewat tombol Fingerprint supaya bot bisa memutar proxy otomatis, atau pakai mode Masuk bila akunnya sudah ada.'
       : '❌ Situs menolak form: ' + notice
     await sendShot(ctx, caption, Markup.inlineKeyboard([
       [Markup.button.callback('Coba isi ulang', 'account_refill')],
@@ -444,24 +537,35 @@ async function checkOutcome(ctx, page) {
 
 async function submitForm(ctx) {
   const login = ctx.session.login
-  login.step = 'submit'
-  await ctx.telegram.editMessageText(ctx.chat.id, login.messageId, undefined, loginText('submit'), formKeyboard()).catch(() => {})
-  await agreeTerms(login.page, login.mode)
-  await submit(login.page)
-  await login.page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {})
-  await new Promise(resolve => setTimeout(resolve, 1500))
-  login.step = 'check'
-  const outcome = await checkOutcome(ctx, login.page)
-  if (outcome === 'otp' || outcome === 'error' || outcome === 'success') return
-  if (outcome === 'tetap') {
-    login.step = 'manual'
-    ctx.session.account = 'manual'
-    terminalProgress(4, 'Hasil form tidak pasti', 'failed')
-    return sendShot(ctx, '❓ Tidak ada OTP dan tidak terdeteksi berhasil.\nPeriksa layar di atas. Kirim OTP bila situs ternyata memintanya, atau tekan Coba isi ulang.', Markup.inlineKeyboard([
-      [Markup.button.callback('Coba isi ulang', 'account_refill')],
-      [Markup.button.callback('Sudah login', 'account_done')],
-      [Markup.button.callback('Batal', 'account_cancel')]
-    ]))
+  login.retries = login.retries || 0
+  for (;;) {
+    login.step = 'submit'
+    await ctx.telegram.editMessageText(ctx.chat.id, login.messageId, undefined, loginText('submit'), formKeyboard()).catch(() => {})
+    await agreeTerms(login.page, login.mode)
+    await submit(login.page)
+    await login.page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {})
+    await new Promise(resolve => setTimeout(resolve, 1500))
+    login.step = 'check'
+    const outcome = await checkOutcome(ctx, login.page)
+    if (outcome === 'retry' && login.retries < 3) {
+      login.retries += 1
+      await login.context?.close().catch(() => {})
+      await startSession(ctx)
+      await ctx.telegram.editMessageText(ctx.chat.id, login.messageId, undefined, loginText('filled'), formKeyboard()).catch(() => {})
+      continue
+    }
+    if (outcome === 'otp' || outcome === 'error' || outcome === 'success') return
+    if (outcome === 'tetap' || outcome === 'retry') {
+      login.step = 'manual'
+      ctx.session.account = 'manual'
+      terminalProgress(4, 'Hasil form tidak pasti', 'failed')
+      return sendShot(ctx, '❓ Tidak ada OTP dan tidak terdeteksi berhasil.\nPeriksa layar di atas. Kirim OTP bila situs ternyata memintanya, atau tekan Coba isi ulang.', Markup.inlineKeyboard([
+        [Markup.button.callback('Coba isi ulang', 'account_refill')],
+        [Markup.button.callback('Sudah login', 'account_done')],
+        [Markup.button.callback('Batal', 'account_cancel')]
+      ]))
+    }
+    return
   }
 }
 
@@ -509,6 +613,10 @@ bot.command('status', async ctx => {
 
 bot.command('batal', async ctx => {
   if (ctx.chat?.type !== 'private') return
+  if (ctx.session.fpSetup) {
+    ctx.session.fpSetup = null
+    return ctx.reply('Pengaturan fingerprint dibatalkan.', menu)
+  }
   if (!ctx.session.login) return ctx.reply('Tidak ada penautan akun yang berjalan.', menu)
   await closeLogin(ctx)
   ctx.session.account = ctx.session.email ? 'email' : false
@@ -545,6 +653,59 @@ bot.hears('Set VCC', ctx => {
   return ctx.reply('Siapkan kartu untuk diisi langsung di checkout resmi.', Markup.inlineKeyboard([
     [Markup.button.callback('Sudah siap', 'ready_card')]
   ]))
+})
+
+// ── Fingerprint: zona waktu + daftar proxy ───────────────────────────────────
+function fpKeyboard() {
+  return Markup.inlineKeyboard([
+    [Markup.button.callback('Atur zona waktu', 'fp_tz'), Markup.button.callback('Tambah proxy', 'fp_proxy')],
+    [Markup.button.callback('Proxy berikutnya', 'fp_next'), Markup.button.callback('Hapus semua proxy', 'fp_clear')]
+  ])
+}
+
+async function showFingerprint(ctx) {
+  const fp = await fingerprint(ctx)
+  return ctx.reply(fpText(fp) + '\n\nRotasi: bila situs menandai browser sebagai bot, bot otomatis pindah ke proxy berikutnya (maksimal 3 kali ulang).', fpKeyboard())
+}
+
+bot.hears('🧬 Fingerprint', ctx => {
+  if (ctx.chat.type !== 'private') return
+  return showFingerprint(ctx)
+})
+
+bot.action('fp_tz', async ctx => {
+  await ctx.answerCbQuery()
+  if (ctx.chat?.type !== 'private') return
+  ctx.session.fpSetup = 'tz'
+  const fp = await fingerprint(ctx)
+  return ctx.reply('Kirim zona waktu IANA, contoh: Asia/Jakarta, Europe/Berlin, America/New_York.\nSekarang: ' + fp.tz + '\nKetik /batal untuk membatalkan.')
+})
+
+bot.action('fp_proxy', async ctx => {
+  await ctx.answerCbQuery()
+  if (ctx.chat?.type !== 'private') return
+  ctx.session.fpSetup = 'proxy'
+  return ctx.reply('Kirim satu atau beberapa proxy, satu per baris (atau dipisah koma).\nFormat: http://user:sandi@host:port, socks5://host:port, atau host:port\nContoh:\nhttp://user:pass@1.2.3.4:8080\nsocks5://5.6.7.8:1080\nKetik /batal untuk membatalkan.')
+})
+
+bot.action('fp_next', async ctx => {
+  await ctx.answerCbQuery()
+  if (ctx.chat?.type !== 'private') return
+  const fp = await fingerprint(ctx)
+  if (fp.proxies.length < 2) return ctx.reply('Perlu minimal 2 proxy untuk memutar. Tambah dulu lewat Tambah proxy.')
+  fp.active = (fp.active + 1) % fp.proxies.length
+  await saveFingerprint(ctx.chat.id, fp)
+  return ctx.reply(fpText(fp) + '\nProxy aktif diganti. Berlaku pada Set Akun berikutnya.')
+})
+
+bot.action('fp_clear', async ctx => {
+  await ctx.answerCbQuery()
+  if (ctx.chat?.type !== 'private') return
+  const fp = await fingerprint(ctx)
+  fp.proxies = []
+  fp.active = 0
+  await saveFingerprint(ctx.chat.id, fp)
+  return ctx.reply('Daftar proxy dihapus. Browser kembali berjalan tanpa proxy.')
 })
 
 bot.action('ready_card', async ctx => {
@@ -659,6 +820,24 @@ bot.action('account_cancel', async ctx => {
 
 bot.on('text', async ctx => {
   if (ctx.chat.type !== 'private') return
+  if (ctx.session.fpSetup) {
+    const text = ctx.message.text.trim()
+    const fp = await fingerprint(ctx)
+    if (ctx.session.fpSetup === 'tz') {
+      if (!validTimeZone(text)) return ctx.reply('Zona waktu tidak dikenal: ' + text.slice(0, 40) + '\nContoh yang benar: Asia/Jakarta, Europe/Berlin.')
+      fp.tz = text
+      ctx.session.fpSetup = null
+      await saveFingerprint(ctx.chat.id, fp)
+      return ctx.reply(fpText(fp) + '\nZona waktu disimpan. Berlaku pada Set Akun berikutnya.')
+    }
+    const parsed = text.split(/[\n,]+/).map(parseProxy).filter(Boolean)
+    if (!parsed.length) return ctx.reply('Tidak ada proxy yang valid. Contoh: http://user:sand@1.2.3.4:8080 atau socks5://5.6.7.8:1080')
+    fp.proxies = parsed.slice(0, 20)
+    fp.active = 0
+    ctx.session.fpSetup = null
+    await saveFingerprint(ctx.chat.id, fp)
+    return ctx.reply(fpText(fp) + '\n' + parsed.length + ' proxy disimpan.')
+  }
   const login = ctx.session.login
   if (login && login.step === 'otp') {
     const code = ctx.message.text.trim()
