@@ -360,6 +360,21 @@ await scenario('penolakan situs diteruskan apa adanya dan akun jadi manual', asy
   assert.ok(link.replies.some(r => r.includes('Situs menolak form') && r.includes('is incorrect')), link.replies.join(' / '))
 })
 
+await scenario('penolakan anti-bot dijelaskan berbeda dari salah sandi', async () => {
+  const fresh = session()
+  const link = makeCtx(fresh)
+  visible('email,password')
+  await bot.registry.hears.get('Set Akun')(link)
+  link.message = { text: 'akun.uji@example.com|rahasia123', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  visible('email,password,submit')
+  process.env.STUB_NOTICE = 'We could not verify that you are human. Please try again.'
+  await bot.registry.action.get('account_submit')(link)
+  delete process.env.STUB_NOTICE
+  assert.equal(fresh.account, 'manual')
+  assert.ok(link.replies.some(r => r.includes('pemeriksaan anti-bot')), link.replies.join(' / '))
+})
+
 await scenario('modal tertutup setelah kirim dianggap berhasil login', async () => {
   const fresh = session()
   const link = makeCtx(fresh)
@@ -415,7 +430,7 @@ for (const name of [...results.keys()]) {
 
 test('seluruh skenario handler selesai tanpa error', () => {
   assert.equal(run.status, 0, run.out)
-  assert.equal(results.size, 22, 'jumlah skenario berubah:\n' + run.out)
+  assert.equal(results.size, 23, 'jumlah skenario berubah:\n' + run.out)
 })
 
 // Batas keamanan URL: hanya HTTPS resmi idea.ai yang diterima.

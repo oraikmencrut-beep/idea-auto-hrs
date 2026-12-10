@@ -8,6 +8,12 @@ Bot Telegram untuk memeriksa halaman penawaran trial Idea.ai dan menautkan akun 
 
 Semua selector auth dapat diganti lewat `.env` bila situs berubah.
 
+Browser dijalankan dengan `channel: chromium` (headless baru) dan user agent Chrome biasa, karena headless shell bawaan menuliskan "HeadlessChrome" dan langsung dicurigai. Bila build chromium belum ada di server, bot otomatis mundur ke headless shell. Ubah lewat `IDEA_BROWSER_CHANNEL=none`, `IDEA_BROWSER_UA`, dan `IDEA_BROWSER_TZ`.
+
+Mode **Daftar** masih bisa ditolak proteksi anti-bot Idea.ai ("We could not verify that you are human"); bot akan menyebutnya sebagai penolakan anti-bot, bukan salah sandi. Mode **Masuk** tidak terkena pemeriksaan itu.
+
+Browser Playwright perlu dipasang di server: `npx playwright install chromium` (jangan `--only-shell`, karena `channel: chromium` butuh build penuh). Di container Pterodactyl, arahkan `TMPDIR` ke folder yang lega karena `/tmp` biasanya kecil.
+
 ## Jalankan di VPS
 
 Gunakan Node.js 22.9 atau lebih baru. Dari direktori repo jalankan:

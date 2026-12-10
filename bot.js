@@ -27,6 +27,20 @@ const sel = {
 const AUTH_MODE = process.env.IDEA_AUTH_MODE === 'register' ? 'register' : 'login'
 // Kalimat kesalahan yang dipakai situs (mis. "The password you entered ... is incorrect").
 const AUTH_ERROR_RE = /(incorrect|wrong password|not registered|no account|already (?:registered|exists|in use)|invalid|opps|something went wrong|required|at least \d+|too short|blocked|suspended|could ?n[o']t|could not)/i
+// Situs menolak bukan karena kredensial, tapi karena proteksi anti-bot (reCAPTCHA/Cloudflare).
+const HUMAN_CHECK_RE = /(verify that you are human|verify you are human|are you human|unusual traffic|captcha)/i
+// Chromium headless bawaan menuliskan "HeadlessChrome" di user agent dan itu langsung
+// ditandai bot. Channel "chromium" memakai headless baru dengan profil yang lebih wajar.
+const BROWSER_CHANNEL = process.env.IDEA_BROWSER_CHANNEL === 'none' ? '' : (process.env.IDEA_BROWSER_CHANNEL || 'chromium')
+const BROWSER_UA = process.env.IDEA_BROWSER_UA || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36'
+const LAUNCH_OPTIONS = {
+  headless: true,
+  viewport: { width: 1440, height: 900 },
+  locale: 'en-US',
+  timezoneId: process.env.IDEA_BROWSER_TZ || 'Europe/Berlin',
+  userAgent: BROWSER_UA,
+  args: ['--disable-blink-features=AutomationControlled', '--no-sandbox', '--disable-dev-shm-usage']
+}
 const OTP_TIMEOUT = Number(process.env.IDEA_OTP_TIMEOUT_MIN || 10) * 60_000
 const OTP_MAX = Number(process.env.IDEA_OTP_MAX || 3)
 const OTP_RE = /^\d{4,8}$/
@@ -275,6 +289,19 @@ async function shot(page) {
   return page.screenshot({ timeout: 6000 }).catch(() => null)
 }
 
+// Channel "chromium" = headless baru dengan user agent wajar; kalau build-nya belum
+// terpasang di server, kembali ke headless shell bawaan supaya bot tetap jalan.
+async function launchBrowser(dir) {
+  if (BROWSER_CHANNEL) {
+    try {
+      return await chromium.launchPersistentContext(dir, { ...LAUNCH_OPTIONS, channel: BROWSER_CHANNEL })
+    } catch (error) {
+      say('channel ' + BROWSER_CHANNEL + ' tidak tersedia (' + String(error.message || error).slice(0, 80) + '), memakai headless bawaan')
+    }
+  }
+  return chromium.launchPersistentContext(dir, LAUNCH_OPTIONS)
+}
+
 async function sendShot(ctx, caption, extra = {}) {
   const photo = await shot(ctxSession.login.page)
   if (!photo) return ctx.reply(caption, extra)
@@ -294,7 +321,7 @@ async function openLogin(ctx) {
   login.dir = dir
   // Viewport desktop: di bawah ~1100px navigasi idea.ai menyusut jadi menu dan
   // tombol "Log in" tidak terlihat sehingga modal auth tidak pernah terbuka.
-  login.context = trackBrowser(await chromium.launchPersistentContext(dir, { headless: true, viewport: { width: 1440, height: 900 } }))
+  login.context = trackBrowser(await launchBrowser(dir))
   const page = login.context.pages()[0] || await login.context.newPage()
   login.page = page
   page.on('crash', () => say('page crash'))
@@ -398,7 +425,11 @@ async function checkOutcome(ctx, page) {
     ctx.session.login.notice = notice
     ctx.session.account = 'manual'
     terminalProgress(4, 'Situs menolak form', 'failed')
-    await sendShot(ctx, '❌ Situs menolak form: ' + notice, Markup.inlineKeyboard([
+    const caption = HUMAN_CHECK_RE.test(notice)
+      ? '🤖 Situs menolak karena pemeriksaan anti-bot, bukan karena email/sandi:\n' + notice +
+        '\nCoba tekan Kirim form sekali lagi (setelah beberapa menit), atau pakai mode Masuk bila akunnya sudah ada.'
+      : '❌ Situs menolak form: ' + notice
+    await sendShot(ctx, caption, Markup.inlineKeyboard([
       [Markup.button.callback('Coba isi ulang', 'account_refill')],
       [Markup.button.callback('Batal', 'account_cancel')]
     ]))
