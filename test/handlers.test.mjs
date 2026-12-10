@@ -112,8 +112,13 @@ class FakePage {
     }
     return self
   }
-  // Hanya dua pemanggil: signedIn (arg objek) dan authNotice (arg selector).
+  // Tiga pemanggil: signedIn (arg objek), authNotice (arg selector), turnstileState (tanpa arg).
   async evaluate(fn, arg) {
+    if (arg === undefined) {
+      if (process.env.STUB_TURNSTILE === 'token') return { token: true, widget: true }
+      if (process.env.STUB_TURNSTILE === 'none') return { token: false, widget: true }
+      return null
+    }
     if (arg && typeof arg === 'object') return process.env.STUB_LOGGED_IN === '1'
     return process.env.STUB_NOTICE || ''
   }
@@ -389,10 +394,14 @@ await scenario('penolakan anti-bot dijelaskan berbeda dari salah sandi', async (
   await bot.registry.on.get('text')(link)
   visible('email,password,submit')
   process.env.STUB_NOTICE = 'We could not verify that you are human. Please try again.'
+  process.env.STUB_TURNSTILE = 'none'
   await bot.registry.action.get('account_submit')(link)
   delete process.env.STUB_NOTICE
+  delete process.env.STUB_TURNSTILE
   assert.equal(fresh.account, 'manual')
   assert.ok(link.replies.some(r => r.includes('pemeriksaan anti-bot')), link.replies.join(' / '))
+  assert.ok(link.replies.some(r => r.includes('Proxy: tidak ada') && r.includes('IP datacenter')), link.replies.join(' / '))
+  assert.ok(link.replies.some(r => r.includes('Cloudflare TIDAK memberi token')), link.replies.join(' / '))
 })
 
 await scenario('modal tertutup setelah kirim dianggap berhasil login', async () => {
@@ -673,6 +682,35 @@ await scenario('batal penautan mengembalikan status akun ke email', async () => 
   assert.ok(last(ctx).includes('Penautan dibatalkan'), last(ctx))
 })
 
+await scenario('penolakan anti-bot menyebut proxy yang dipakai, bukan menyuruh menambah proxy', async () => {
+  const fresh = session()
+  const link = makeCtx(fresh)
+  await bot.registry.action.get('fp_proxy')(link)
+  link.message = { text: 'http://1.1.1.1:8080', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  visible('email,password')
+  await bot.registry.hears.get('Set Akun')(link)
+  link.message = { text: 'akun.uji@example.com|rahasia123', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  visible('email,password,submit')
+  process.env.STUB_NOTICE = 'We could not verify that you are human. Please try again.'
+  process.env.STUB_TURNSTILE = 'token'
+  await bot.registry.action.get('account_submit')(link)
+  delete process.env.STUB_NOTICE
+  delete process.env.STUB_TURNSTILE
+  const caption = link.replies.find(r => r.includes('pemeriksaan anti-bot')) || ''
+  assert.ok(caption.includes('Proxy: 1.1.1.1:8080 (#1/1)'), link.replies.join(' / '))
+  assert.ok(caption.includes('Cloudflare sudah memberi token'), caption)
+  assert.ok(caption.includes('Tambah minimal satu proxy lagi'), caption)
+  assert.ok(!caption.includes('IP datacenter'), caption)
+  // Fingerprint tersimpan per chat id dan semua skenario memakai chat 12345, jadi file
+  // yang dibuat di sini dibersihkan lagi supaya skenario sesudahnya mulai tanpa proxy.
+  const fs = await import('node:fs/promises')
+  await fs.rm('data/fingerprint-' + link.chat.id + '.json', { force: true })
+  delete fresh.session
+  delete fresh.fp
+})
+
 for (const timer of timers) clearInterval(timer)
 for (const line of results) console.log('RESULT ' + JSON.stringify(line))
 process.exit(0)
@@ -714,7 +752,7 @@ for (const name of [...results.keys()]) {
 
 test('seluruh skenario handler selesai tanpa error', () => {
   assert.equal(run.status, 0, run.out)
-  assert.equal(results.size, 43, 'jumlah skenario berubah:\n' + run.out)
+  assert.equal(results.size, 44, 'jumlah skenario berubah:\n' + run.out)
 })
 
 // Batas keamanan URL: hanya HTTPS resmi idea.ai yang diterima.

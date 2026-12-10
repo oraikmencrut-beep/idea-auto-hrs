@@ -499,7 +499,124 @@ const STEALTH_SCRIPT = () => {
   Object.defineProperty(navigator, 'webdriver', { get: () => undefined })
   Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] })
   Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] })
+  Object.defineProperty(navigator, 'platform', { get: () => 'Win32' })
+  Object.defineProperty(navigator, 'vendor', { get: () => 'Google Inc.' })
+  Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 })
+  Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 })
   window.chrome = window.chrome || { runtime: {} }
+  window.chrome.app = window.chrome.app || { isInstalled: false }
+  // Container Pterodactyl tidak punya GPU: WebGL melaporkan "SwiftShader", salah satu
+  // penanda headless yang paling mudah dibaca Cloudflare. Kartu grafis biasa dipakai
+  // sebagai gantinya supaya cocok dengan user agent Windows di atas.
+  const patch = proto => {
+    if (!proto) return
+    const real = proto.getParameter
+    proto.getParameter = function (parameter) {
+      if (parameter === 37445) return 'Google Inc. (NVIDIA)'
+      if (parameter === 37446) return 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)'
+      return real.call(this, parameter)
+    }
+  }
+  patch(window.WebGLRenderingContext && WebGLRenderingContext.prototype)
+  patch(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype)
+}
+
+// User agent Chrome Windows, tetapi Chromium di server melaporkan platform Linux dan
+// brand "Chromium" lewat Client Hints. Selisih itu sendiri sudah jadi tanda bot, jadi
+// keduanya diselaraskan lewat CDP. Server tanpa CDP hanya kehilangan satu lapis ini.
+const CHROME_MAJOR = (BROWSER_UA.match(/Chrome\/(\d+)/) || [])[1] || '159'
+const CLIENT_HINTS = {
+  brands: [
+    { brand: 'Chromium', version: CHROME_MAJOR },
+    { brand: 'Google Chrome', version: CHROME_MAJOR },
+    { brand: 'Not?A_Brand', version: '8' }
+  ],
+  fullVersionList: [
+    { brand: 'Chromium', version: CHROME_MAJOR + '.0.0.0' },
+    { brand: 'Google Chrome', version: CHROME_MAJOR + '.0.0.0' },
+    { brand: 'Not?A_Brand', version: '8.0.0.0' }
+  ],
+  platform: 'Windows',
+  platformVersion: '15.0.0',
+  architecture: 'x86',
+  bitness: '64',
+  model: '',
+  mobile: false,
+  wow64: false
+}
+
+async function alignClientHints(page) {
+  const context = page?.context?.()
+  if (typeof context?.newCDPSession !== 'function') return false
+  try {
+    const session = await context.newCDPSession(page)
+    await session.send('Emulation.setUserAgentOverride', {
+      userAgent: BROWSER_UA,
+      acceptLanguage: 'en-US,en',
+      platform: 'Win32',
+      userAgentMetadata: CLIENT_HINTS
+    })
+    return true
+  } catch (error) {
+    say('Client Hints tidak bisa diselaraskan: ' + String(error.message || error).slice(0, 60))
+    return false
+  }
+}
+
+// Cloudflare Turnstile di idea.ai mengisi input cf-turnstile-response lebih dulu, lalu
+// aplikasinya mengirim token itu sebagai header X-Turnstile-Token. Bila token tidak ada,
+// situs menjawab "We could not verify that you are human" — jadi status token dipakai
+// untuk membedakan "ditolak sebelum pemeriksaan" dari "token dikirim tapi ditolak".
+async function turnstileState(page) {
+  if (typeof page.evaluate !== 'function') return null
+  const state = await page.evaluate(() => {
+    const input = document.querySelector('input[name="cf-turnstile-response"]')
+    const widget = document.querySelector('iframe[src*="challenges.cloudflare.com"]')
+    return { token: Boolean(input && input.value), widget: Boolean(widget) }
+  }).catch(() => null)
+  if (!state || typeof state !== 'object') return null
+  return { token: Boolean(state.token), widget: Boolean(state.widget) }
+}
+
+// Gerakan kursor dan gulir kecil sebelum form dikirim: Turnstile menilai ada tidaknya
+// interaksi manusia, dan form yang diisi lalu langsung dikirim tanpa gerakan apa pun
+// mudah dicurigai.
+async function warmUp(page) {
+  try {
+    for (let step = 0; step < 3; step += 1) {
+      await page.mouse.move(520 + step * 90, 340 + step * 45, { steps: 12 })
+      await humanPause(120, 320)
+    }
+    await page.mouse.wheel(0, 120)
+  } catch {
+    // Stub test dan engine tanpa mouse cukup dilewati.
+  }
+  await humanPause(150, 400)
+}
+
+// Ditolak Turnstile bukan berarti email atau sandi salah, jadi pesan galat menyebut
+// datanya: proxy mana yang dipakai dan apakah Cloudflare sempat memberi token.
+function antiBotHint(ctx) {
+  const fp = ctx.session.fp || {}
+  const proxies = fp.proxies || []
+  const active = proxies[fp.active] || null
+  const proxyText = active ? active.label + ' (#' + (fp.active + 1) + '/' + proxies.length + ')' : 'tidak ada'
+  const turnstile = ctx.session.login?.turnstile
+  const tokenText = !turnstile
+    ? 'status token Cloudflare tidak terbaca'
+    : turnstile.token ? 'Cloudflare sudah memberi token' : 'Cloudflare TIDAK memberi token'
+  const lines = ['Proxy: ' + proxyText + ' · ' + tokenText]
+  if (!proxies.length) {
+    lines.push('Tanpa proxy, IP datacenter hosting hampir selalu ditolak. Tambahkan proxy residential lewat tombol Fingerprint.')
+  } else if (proxies.length < 2) {
+    lines.push('Tambah minimal satu proxy lagi supaya bot bisa memutar proxy otomatis saat ditolak.')
+  } else {
+    lines.push('Bot sudah memutar semua proxy yang ada. Tambah proxy baru atau pakai mode Masuk bila akunnya sudah ada.')
+  }
+  if (turnstile && !turnstile.token) {
+    lines.push('Pemeriksaan gagal di sisi browser/IP sebelum token terbentuk, jadi email dan sandi tidak salah.')
+  }
+  return lines.join('\n')
 }
 
 // Membuka Chromium, beranda idea.ai, modal auth, dan mengisi email+sandi.
@@ -520,6 +637,7 @@ async function startSession(ctx) {
     if (typeof login.context.addInitScript === 'function') await login.context.addInitScript(STEALTH_SCRIPT).catch(() => {})
     const page = login.context.pages()[0] || await login.context.newPage()
     login.page = page
+    await alignClientHints(page)
     page.on('crash', () => say('page crash'))
     let response
     try {
@@ -681,8 +799,7 @@ async function checkOutcome(ctx, page) {
     ctx.session.account = 'manual'
     terminalProgress(4, 'Situs menolak form', 'failed')
     const caption = HUMAN_CHECK_RE.test(notice)
-      ? '🤖 Situs menolak karena pemeriksaan anti-bot, bukan karena email/sandi:\n' + notice +
-        '\nTambahkan proxy lewat tombol Fingerprint supaya bot bisa memutar proxy otomatis, atau pakai mode Masuk bila akunnya sudah ada.'
+      ? '🤖 Situs menolak karena pemeriksaan anti-bot Cloudflare (Turnstile), bukan karena email/sandi:\n' + notice + '\n' + antiBotHint(ctx)
       : '❌ Situs menolak form: ' + notice
     await sendShot(ctx, caption, Markup.inlineKeyboard([
       [Markup.button.callback('Coba isi ulang', 'account_refill')],
@@ -738,9 +855,11 @@ async function submitForm(ctx) {
     login.step = 'submit'
     await ctx.telegram.editMessageText(ctx.chat.id, login.messageId, undefined, loginText('submit'), formKeyboard()).catch(() => {})
     await agreeTerms(login.page, login.mode)
+    await warmUp(login.page)
     await submit(login.page)
     await login.page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {})
     await sleep(1200)
+    login.turnstile = await turnstileState(login.page)
     login.step = 'check'
     const outcome = await waitForResult(ctx, login.page)
     if (outcome === 'retry' && login.retries < 3) {
