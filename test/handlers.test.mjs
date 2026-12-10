@@ -97,9 +97,21 @@ class FakePage {
   constructor() { this.submitted = false; this.agreeChecked = false }
   url() { return process.env.STUB_URL || 'https://www.idea.ai/' }
   on() {}
-  async goto() { return { ok: () => true, status: () => 200 } }
+  async goto() {
+    if (process.env.STUB_GOTO_FAIL === '1') return { ok: () => false, status: () => 500 }
+    return { ok: () => true, status: () => 200 }
+  }
   locator(selector) { return locator(selector, this) }
-  getByText() { return locator('text', this) }
+  // Dipakai checkTrial: ada tidaknya tawaran trial ditentukan env, bukan waktu tunggu.
+  getByText() {
+    const self = {
+      first: () => self,
+      waitFor: async () => {
+        if (process.env.STUB_OFFER !== '1') throw new Error('tawaran trial tidak terlihat')
+      }
+    }
+    return self
+  }
   // Hanya dua pemanggil: signedIn (arg objek) dan authNotice (arg selector).
   async evaluate(fn, arg) {
     if (arg && typeof arg === 'object') return process.env.STUB_LOGGED_IN === '1'
@@ -455,6 +467,212 @@ await scenario('rotasi proxy otomatis saat situs menandai browser sebagai bot', 
   assert.ok(link.replies.some(r => r.includes('Browser terdeteksi situs. Proxy diganti ke #2/2')), link.replies.join(' / '))
 })
 
+await scenario('situs minta verifikasi email: akun dibuat, bukan dianggap gagal', async () => {
+  const fresh = session()
+  const link = makeCtx(fresh)
+  visible('email,password')
+  await bot.registry.hears.get('Set Akun')(link)
+  link.message = { text: 'akun.uji@example.com|rahasia123', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  visible('email,password,dialog,submit')
+  process.env.STUB_NOTICE = 'Check your inbox to verify your email address.'
+  await bot.registry.action.get('account_submit')(link)
+  delete process.env.STUB_NOTICE
+  assert.equal(fresh.login.step, 'verify')
+  assert.equal(fresh.account, 'manual')
+  assert.ok(link.replies.some(r => r.includes('verifikasi email')), link.replies.join(' / '))
+})
+
+await scenario('proses ulang menghapus folder sesi browser lalu login ulang dari awal', async () => {
+  const fresh = session()
+  const link = makeCtx(fresh)
+  visible('email,password')
+  await bot.registry.hears.get('Set Akun')(link)
+  link.message = { text: 'akun.uji@example.com|rahasia123', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  const fs = await import('node:fs/promises')
+  await fs.writeFile('.sessions/12345/marker.txt', 'sisa sesi lama')
+  delete globalThis.__stubContextDir
+  await bot.registry.action.get('account_refill')(link)
+  const kept = await fs.access('.sessions/12345/marker.txt').then(() => true, () => false)
+  assert.equal(kept, false, 'folder sesi lama belum dihapus')
+  assert.equal(globalThis.__stubContextDir, '.sessions/12345')
+  assert.equal(fresh.login.step, 'filled')
+  assert.ok(link.replies.some(r => r.includes('Sesi browser baru dibuat')), link.replies.join(' / '))
+})
+
+await scenario('daftar proxy tetap utuh setelah proses ulang', async () => {
+  const fp = session()
+  const link = makeCtx(fp)
+  await bot.registry.action.get('fp_proxy')(link)
+  link.message = { text: 'http://1.1.1.1:8080\\nhttp://2.2.2.2:8080', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  visible('email,password')
+  await bot.registry.hears.get('Set Akun')(link)
+  link.message = { text: 'akun.uji@example.com|rahasia123', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  await bot.registry.action.get('account_refill')(link)
+  const saved = await loadFp(link)
+  assert.equal(saved.proxies.length, 2)
+  assert.equal(saved.proxies[1].server, 'http://2.2.2.2:8080')
+})
+
+await scenario('proxy dipulihkan dari salinan cadangan saat file utama hilang', async () => {
+  const fp = session()
+  const link = makeCtx(fp)
+  await bot.registry.action.get('fp_proxy')(link)
+  link.message = { text: 'http://9.9.9.9:8080', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  const fs = await import('node:fs/promises')
+  await fs.rm('data/fingerprint-12345.json')
+  const again = makeCtx(session())
+  await bot.registry.hears.get('🧬 Fingerprint')(again)
+  assert.match(last(again), /9\\.9\\.9\\.9:8080/)
+  assert.equal((await loadFp(again)).proxies.length, 1)
+})
+
+// ── Klaim trial (Mulai Proses), kontrol proxy manual, OTP ulang, status akun ──
+// Kode di bawah ini hidup di dalam template literal: garis miring dan baris baru
+// ditulis lewat includes() dan SEP supaya tidak perlu escape.
+const SEP = String.fromCharCode(10)
+const joined = ctx => ctx.replies.join(SEP)
+// checkTrial memperbarui pesan (caption foto) alih-alih membalas, jadi edit ikut dicatat.
+function captureEdits(ctx) {
+  ctx.telegram = {
+    ...bot.telegram,
+    editMessageText: async (chatId, id, extra, text) => { ctx.replies.push(String(text)); return true },
+    editMessageMedia: async (chatId, id, extra, media) => { ctx.replies.push(String((media && media.caption) || '')); return true }
+  }
+  return ctx
+}
+
+await scenario('Mulai Proses tanpa VCC hanya menampilkan menu, browser tidak dijalankan', async () => {
+  const ctx = makeCtx(session())
+  await bot.registry.hears.get('▶️ Mulai Proses')(ctx)
+  assert.ok(last(ctx).includes('Persiapan 0/2'), last(ctx))
+  assert.equal(joined(ctx).includes('Cek penawaran'), false)
+})
+
+await scenario('Mulai Proses menolak saat penautan akun masih berjalan', async () => {
+  const ctx = makeCtx(session({ card: true, account: 'login', login: { step: 'otp' } }))
+  await bot.registry.hears.get('▶️ Mulai Proses')(ctx)
+  assert.ok(last(ctx).includes('Penautan akun belum selesai'), last(ctx))
+  assert.equal(joined(ctx).includes('Cek penawaran'), false)
+})
+
+await scenario('cek trial gagal di tahap 2 dilaporkan gagal, bukan sukses', async () => {
+  process.env.STUB_GOTO_FAIL = '1'
+  try {
+    const ctx = captureEdits(makeCtx(session({ card: true, account: 'confirmed' })))
+    await bot.registry.command.get('trial')(ctx)
+    const text = joined(ctx)
+    assert.ok(text.includes('Gagal di tahap 2/4'), text)
+    assert.equal(text.includes('Tawaran trial terlihat'), false)
+  } finally { delete process.env.STUB_GOTO_FAIL }
+})
+
+await scenario('cek trial 4/4 melaporkan tawaran terlihat lalu melepas kunci browser', async () => {
+  process.env.STUB_OFFER = '1'
+  try {
+    const ctx = captureEdits(makeCtx(session({ card: true, account: 'manual' })))
+    await bot.registry.hears.get('▶️ Mulai Proses')(ctx)
+    const text = joined(ctx)
+    assert.ok(text.includes('4/4'), text)
+    assert.ok(text.includes('Tawaran trial terlihat'), text)
+    const again = makeCtx(session({ card: true, account: 'manual' }))
+    await bot.registry.command.get('trial')(again)
+    assert.equal(joined(again).includes('Browser lagi dipakai'), false)
+  } finally { delete process.env.STUB_OFFER }
+})
+
+await scenario('proxy berikutnya memutar #1 ke #2 lalu kembali ke #1', async () => {
+  const link = makeCtx(session())
+  await bot.registry.action.get('fp_proxy')(link)
+  link.message = { text: ['http://5.5.5.5:8080', 'http://6.6.6.6:8080'].join(SEP), message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  const next = makeCtx(session())
+  await bot.registry.action.get('fp_next')(next)
+  assert.ok(last(next).includes('#2/2'), last(next))
+  assert.equal((await loadFp(next)).active, 1)
+  await bot.registry.action.get('fp_next')(next)
+  assert.ok(last(next).includes('#1/2'), last(next))
+  assert.equal((await loadFp(next)).active, 0)
+})
+
+await scenario('proxy berikutnya menolak saat proxy kurang dari dua', async () => {
+  const link = makeCtx(session())
+  await bot.registry.action.get('fp_proxy')(link)
+  link.message = { text: 'http://7.7.7.7:8080', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  const next = makeCtx(session())
+  await bot.registry.action.get('fp_next')(next)
+  assert.ok(last(next).includes('minimal 2 proxy'), last(next))
+  assert.equal((await loadFp(next)).active, 0)
+})
+
+await scenario('baris proxy tidak valid diabaikan dan tidak menyimpan apa pun', async () => {
+  const link = makeCtx(session())
+  await bot.registry.action.get('fp_proxy')(link)
+  link.message = { text: ['ftp://1.2.3.4:21', '1.2.3.4', 'http://user:sandi@host.tanpa.port'].join(SEP), message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  assert.ok(last(link).includes('Tidak ada proxy yang valid'), last(link))
+  const saved = await loadFp(link)
+  assert.equal(saved.proxies.length, 1, 'daftar lama tidak boleh berubah')
+  assert.equal(saved.proxies[0].server, 'http://7.7.7.7:8080')
+})
+
+await scenario('hapus semua proxy mengosongkan daftar dan mengembalikan tanpa proxy', async () => {
+  const link = makeCtx(session())
+  await bot.registry.action.get('fp_proxy')(link)
+  link.message = { text: ['http://8.8.8.8:8080', 'http://8.8.4.4:8080'].join(SEP), message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  await bot.registry.action.get('fp_clear')(link)
+  assert.ok(last(link).includes('Daftar proxy dihapus'), last(link))
+  const saved = await loadFp(link)
+  assert.deepEqual(saved.proxies, [])
+  assert.equal(saved.active, 0)
+})
+
+await scenario('kirim ulang OTP mereset percobaan hanya saat OTP diminta', async () => {
+  const login = { step: 'otp', attempt: 2, mode: 'login' }
+  const ctx = makeCtx(session({ account: 'otp', login }))
+  await bot.registry.action.get('account_resend')(ctx)
+  assert.equal(login.attempt, 0)
+  assert.equal(ctx.session.account, 'otp')
+  assert.ok(last(ctx).includes('Kirim form untuk meminta kode baru'), last(ctx))
+
+  const idle = makeCtx(session())
+  const answers = []
+  idle.answerCbQuery = async text => { answers.push(String(text || '')); return true }
+  await bot.registry.action.get('account_resend')(idle)
+  assert.ok(answers.join(' ').includes('OTP tidak sedang diminta'), answers.join(' '))
+  assert.equal(idle.replies.length, 0, 'tidak boleh membalas saat OTP tidak diminta')
+})
+
+await scenario('OTP keempat ditolak saat batas IDEA_OTP_MAX sudah tercapai', async () => {
+  const login = { step: 'otp', attempt: 3, mode: 'login' }
+  const ctx = makeCtx(session({ account: 'otp', login }), { text: '1234' })
+  await bot.registry.on.get('text')(ctx)
+  assert.ok(last(ctx).includes('Batas 3 kali kirim OTP tercapai'), last(ctx))
+  assert.equal(login.attempt, 3, 'percobaan tidak boleh bertambah setelah batas')
+  assert.equal(ctx.session.account, 'otp')
+  assert.equal(joined(ctx).includes('Mengirim OTP 4/3'), false)
+})
+
+await scenario('tandai sudah login menandai akun manual tanpa verifikasi bot', async () => {
+  const ctx = makeCtx(session({ account: 'login' }))
+  await bot.registry.action.get('account_done')(ctx)
+  assert.equal(ctx.session.account, 'manual')
+  assert.ok(last(ctx).includes('Ditandai sudah login oleh user'), last(ctx))
+})
+
+await scenario('batal penautan mengembalikan status akun ke email', async () => {
+  const ctx = makeCtx(session({ account: 'login', email: 'akun.uji@example.com' }))
+  await bot.registry.action.get('account_cancel')(ctx)
+  assert.equal(ctx.session.account, 'email')
+  assert.ok(last(ctx).includes('Penautan dibatalkan'), last(ctx))
+})
+
 for (const timer of timers) clearInterval(timer)
 for (const line of results) console.log('RESULT ' + JSON.stringify(line))
 process.exit(0)
@@ -471,9 +689,10 @@ after(() => rmSync(WORK, { recursive: true, force: true }))
 function spawn(file, env = {}) {
   const out = spawnSync('node', ['--import', join(WORK, 'hooks.mjs'), join(WORK, file)], {
     cwd: WORK,
-    env: { ...process.env, BOT_TOKEN: TOKEN, ...env },
+    // Penantian hasil form dipersingkat: yang diuji logikanya, bukan durasi tunggu.
+    env: { ...process.env, BOT_TOKEN: TOKEN, IDEA_RESULT_TIMEOUT_S: '0', IDEA_DATA_BACKUP_DIR: join(WORK, 'backup'), ...env },
     encoding: 'utf8',
-    timeout: 60000
+    timeout: 120000
   })
   return { status: out.status, out: (out.stdout || '') + (out.stderr || '') }
 }
@@ -495,7 +714,7 @@ for (const name of [...results.keys()]) {
 
 test('seluruh skenario handler selesai tanpa error', () => {
   assert.equal(run.status, 0, run.out)
-  assert.equal(results.size, 27, 'jumlah skenario berubah:\n' + run.out)
+  assert.equal(results.size, 43, 'jumlah skenario berubah:\n' + run.out)
 })
 
 // Batas keamanan URL: hanya HTTPS resmi idea.ai yang diterima.

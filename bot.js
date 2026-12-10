@@ -45,6 +45,14 @@ const OTP_TIMEOUT = Number(process.env.IDEA_OTP_TIMEOUT_MIN || 10) * 60_000
 const OTP_MAX = Number(process.env.IDEA_OTP_MAX || 3)
 const OTP_RE = /^\d{4,8}$/
 const DEBUG = Boolean(process.env.DEBUG_SCREENSHOT)
+// Setelah form dikirim, situs kadang butuh puluhan detik (validasi akun, kirim email)
+// tanpa mengubah URL. Bot menunggu tanda pasti sampai batas ini, tidak berhenti
+// setelah networkidle seperti sebelumnya sehingga sempat "tidak terdeteksi berhasil".
+const rawResultTimeout = process.env.IDEA_RESULT_TIMEOUT_S
+const RESULT_TIMEOUT = (rawResultTimeout === undefined || rawResultTimeout === '' ? 45 : Math.max(0, Number(rawResultTimeout) || 0)) * 1000
+const POLL_MS = 600
+// Situs menutup alur daftar dengan permintaan verifikasi email, bukan modal hilang.
+const VERIFY_RE = /((?:verify|confirm|activate|check)\s+your\s+(?:e-?mail|inbox)|we(?:'ve| have)?\s+sent\s+(?:you\s+)?(?:a\s+|an\s+)?(?:verification|confirmation|code|link|e-?mail)[^.!?]{0,90})/i
 
 const url = new URL(process.env.IDEA_TRIAL_URL || 'https://www.idea.ai/')
 if (url.protocol !== 'https:' || !['idea.ai', 'www.idea.ai'].includes(url.hostname) || url.username || url.password || url.port) {
@@ -82,6 +90,42 @@ function terminalProgress(step, label, state = 'running') {
 
 function say(text) {
   console.log(text.replace(/pw=\S+/g, 'pw=***'))
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const random = (min, max) => min + Math.floor(Math.random() * (max - min + 1))
+// Manusia tidak mengetik dengan jeda tetap, tidak mengklik tanpa menggerakkan kursor,
+// dan berhenti sebentar seolah membaca sebelum menekan tombol.
+async function humanPause(min = 180, max = 520) {
+  await sleep(random(min, max))
+}
+
+async function moveTo(locator) {
+  const page = typeof locator.page === 'function' ? locator.page() : null
+  const box = typeof locator.boundingBox === 'function' ? await locator.boundingBox().catch(() => null) : null
+  if (!page?.mouse || !box) return false
+  const x = box.x + box.width * (0.25 + Math.random() * 0.5)
+  const y = box.y + box.height * (0.25 + Math.random() * 0.5)
+  await page.mouse.move(x, y, { steps: random(6, 18) }).catch(() => {})
+  await humanPause(90, 260)
+  return true
+}
+
+async function humanClick(locator) {
+  await humanPause(120, 400)
+  await moveTo(locator)
+  await locator.click({ timeout: 5000 })
+}
+
+async function humanType(field, value) {
+  await humanClick(field)
+  await field.fill('').catch(() => {})
+  await humanPause(140, 320)
+  for (const character of String(value)) {
+    await field.type(character, { delay: random(40, 110) }).catch(() => {})
+    if (character === ' ' || Math.random() < 0.08) await humanPause(120, 380)
+  }
+  await humanPause(80, 220)
 }
 
 async function checkTrial(ctx) {
@@ -196,21 +240,24 @@ async function pick(page, selector, label) {
 
 async function typeInto(page, selector, value, label) {
   const field = await pick(page, selector, label)
-  await field.click({ timeout: 5000 })
-  await field.fill('')
-  await field.fill(value).catch(() => field.type(value, { delay: 25 }))
+  await humanType(field, value)
   return field
 }
 
 async function submit(page) {
   const button = page.locator(sel.submit).first()
   if (await button.isVisible().catch(() => false)) {
-    await button.click({ timeout: 5000 })
+    // Berhenti sebentar sebelum menekan, seperti orang yang selesai mengisi form.
+    await humanPause(300, 900)
+    await humanClick(button)
     return
   }
   // No submit button, fall back to pressing Enter in the last field.
   const password = page.locator(sel.password).first()
-  if (await password.isVisible().catch(() => false)) return password.press('Enter')
+  if (await password.isVisible().catch(() => false)) {
+    await humanPause(200, 500)
+    return password.press('Enter')
+  }
   const email = page.locator(sel.email).first()
   return email.press('Enter')
 }
@@ -226,7 +273,7 @@ async function openAuthDialog(page) {
   for (let i = 0; i < 15; i++) {
     const opener = page.locator(sel.openAuth).first()
     if (await opener.isVisible().catch(() => false)) {
-      await opener.click({ timeout: 5000 }).catch(() => say('tombol Log in tidak bisa diklik'))
+      await humanClick(opener).catch(() => say('tombol Log in tidak bisa diklik'))
       if (await isVisible(page, sel.email)) return
     }
     await new Promise(resolve => setTimeout(resolve, 1000))
@@ -240,7 +287,7 @@ async function openAuthDialog(page) {
 async function applyMode(page, mode) {
   const toggle = page.locator(mode === 'register' ? sel.modeRegister : sel.modeLogin).first()
   if (await toggle.isVisible().catch(() => false)) {
-    await toggle.click({ timeout: 5000 }).catch(() => {})
+    await humanClick(toggle).catch(() => {})
     await new Promise(resolve => setTimeout(resolve, 900))
   }
   await pick(page, sel.password, 'password')
@@ -260,7 +307,7 @@ async function agreeTerms(page, mode) {
   const label = page.locator(mode === 'register' ? sel.agreeRegister : sel.agreeRemember).first()
   // Tanpa isChecked() (mis. stub/engine lain) cukup satu klik dan selesai.
   if (typeof box.isChecked !== 'function') {
-    if (await label.isVisible().catch(() => false)) await label.click({ timeout: 5000 }).catch(() => {})
+    if (await label.isVisible().catch(() => false)) await humanClick(label).catch(() => {})
     else if (await box.isVisible().catch(() => false)) await box.click({ timeout: 5000 }).catch(() => {})
     return
   }
@@ -302,9 +349,13 @@ async function shot(page) {
 }
 
 // ── Fingerprint: zona waktu + daftar proxy, tersimpan per chat ───────────────
-const FP_DIR = 'data'
+// data/ bisa ikut terhapus saat panel melakukan redeploy/reinstall. Karena itu setiap
+// simpanan juga ditulis ke salinan cadangan di folder home (bertahan antar restart dan
+// tidak ikut git clone), lalu dipulihkan otomatis saat file utama hilang.
+const FP_DIR = process.env.IDEA_DATA_DIR || 'data'
+const FP_BACKUP_DIR = process.env.IDEA_DATA_BACKUP_DIR || (process.env.HOME || '.') + '/.hrs-idea'
 const FP_DEFAULT = { tz: process.env.IDEA_BROWSER_TZ || 'Europe/Berlin', proxies: [], active: 0 }
-const fpPath = chatId => FP_DIR + '/fingerprint-' + chatId + '.json'
+const fpPath = (chatId, dir = FP_DIR) => dir + '/fingerprint-' + chatId + '.json'
 
 function validTimeZone(tz) {
   try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return true } catch { return false }
@@ -329,26 +380,70 @@ function parseProxy(line) {
   }
 }
 
-async function loadFingerprint(chatId) {
-  const fs = await import('node:fs/promises')
-  const raw = await fs.readFile(fpPath(chatId), 'utf8').catch(() => '')
-  if (!raw) return { ...FP_DEFAULT, proxies: [] }
+function fingerprintFrom(raw) {
+  if (!raw) return null
   try {
     const saved = JSON.parse(raw)
+    // Proxy tersimpan sebagai objek {server,username,password}; dulu objek itu diumpankan
+    // lagi ke parseProxy (yang hanya menerima teks) sehingga semua proxy terbuang dan
+    // daftarnya kosong setiap kali bot dimuat ulang / panel di-restart.
+    const proxies = (Array.isArray(saved.proxies) ? saved.proxies : []).map(item => {
+      if (typeof item === 'string') return parseProxy(item)
+      if (!item || !item.server) return null
+      const parsed = parseProxy(item.server)
+      if (!parsed) return null
+      parsed.username = item.username || undefined
+      parsed.password = item.password || undefined
+      parsed.label = item.label || parsed.label
+      return parsed
+    }).filter(Boolean)
     return {
       tz: validTimeZone(saved.tz) ? saved.tz : FP_DEFAULT.tz,
-      proxies: Array.isArray(saved.proxies) ? saved.proxies.map(parseProxy).filter(Boolean) : [],
-      active: Number(saved.active) || 0
+      proxies,
+      active: Math.min(Number(saved.active) || 0, Math.max(proxies.length - 1, 0))
     }
   } catch {
-    return { ...FP_DEFAULT, proxies: [] }
+    return null
   }
+}
+
+async function loadFingerprint(chatId) {
+  const fs = await import('node:fs/promises')
+  for (const dir of [FP_DIR, FP_BACKUP_DIR]) {
+    const raw = await fs.readFile(fpPath(chatId, dir), 'utf8').catch(() => '')
+    const fp = fingerprintFrom(raw)
+    if (fp) {
+      // Salinan di folder home ditemukan lebih dulu? Tulis ulang ke file utama.
+      if (dir !== FP_DIR) await saveFingerprint(chatId, fp).catch(() => {})
+      return fp
+    }
+  }
+  return { ...FP_DEFAULT, proxies: [] }
+}
+
+// Tulis ke file sementara lalu rename, supaya file tidak rusak bila panel mematikan
+// proses tepat saat menyimpan.
+async function writeAtomic(file, text) {
+  const fs = await import('node:fs/promises')
+  const temp = file + '.tmp'
+  await fs.writeFile(temp, text)
+  await fs.rename(temp, file)
 }
 
 async function saveFingerprint(chatId, fp) {
   const fs = await import('node:fs/promises')
-  await fs.mkdir(FP_DIR, { recursive: true })
-  await fs.writeFile(fpPath(chatId), JSON.stringify({ tz: fp.tz, proxies: fp.proxies, active: fp.active }, null, 2))
+  const body = JSON.stringify({ tz: fp.tz, proxies: fp.proxies, active: fp.active }, null, 2)
+  const errors = []
+  for (const dir of [FP_DIR, FP_BACKUP_DIR]) {
+    try {
+      await fs.mkdir(dir, { recursive: true })
+      await writeAtomic(fpPath(chatId, dir), body)
+    } catch (error) {
+      errors.push(dir + ': ' + String(error.message || error).slice(0, 60))
+    }
+  }
+  if (errors.length === 2) throw new Error('fingerprint tidak tersimpan (' + errors.join('; ') + ')')
+  if (errors.length === 1) say('salinan cadangan fingerprint gagal: ' + errors[0])
 }
 
 async function fingerprint(ctx) {
@@ -398,6 +493,15 @@ async function sendShot(ctx, caption, extra = {}) {
   return ctx.replyWithPhoto({ source: photo, filename: 'idea.png' }, { caption, ...extra })
 }
 
+// Chromium resmi tetap menandai dirinya lewat navigator.webdriver dan bahasa bawaan.
+// Skrip kecil ini membuat browser terbaca seperti Chrome desktop biasa.
+const STEALTH_SCRIPT = () => {
+  Object.defineProperty(navigator, 'webdriver', { get: () => undefined })
+  Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] })
+  Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] })
+  window.chrome = window.chrome || { runtime: {} }
+}
+
 // Membuka Chromium, beranda idea.ai, modal auth, dan mengisi email+sandi.
 // Dipakai awal Set Akun maupun saat mengulang dengan proxy berikutnya.
 async function startSession(ctx) {
@@ -409,21 +513,54 @@ async function startSession(ctx) {
   login.dir = dir
   // Viewport desktop: di bawah ~1100px navigasi idea.ai menyusut jadi menu dan
   // tombol "Log in" tidak terlihat sehingga modal auth tidak pernah terbuka.
-  const fp = await fingerprint(ctx)
-  login.context = trackBrowser(await launchBrowser(dir, fp))
-  const page = login.context.pages()[0] || await login.context.newPage()
-  login.page = page
-  page.on('crash', () => say('page crash'))
-  const response = await page.goto(loginUrl.href, { waitUntil: 'domcontentloaded', timeout: 30000 })
-  if (!response?.ok()) throw new Error('halaman login tidak merespons normal')
+  for (let attempt = 0; ; attempt += 1) {
+    const fp = await fingerprint(ctx)
+    login.context = trackBrowser(await launchBrowser(dir, fp))
+    // Browser lama (dan stub test) belum tentu punya addInitScript.
+    if (typeof login.context.addInitScript === 'function') await login.context.addInitScript(STEALTH_SCRIPT).catch(() => {})
+    const page = login.context.pages()[0] || await login.context.newPage()
+    login.page = page
+    page.on('crash', () => say('page crash'))
+    let response
+    try {
+      response = await page.goto(loginUrl.href, { waitUntil: 'domcontentloaded', timeout: 30000 })
+    } catch (error) {
+      // Proxy yang sudah mati membuat beranda tidak terbuka; pindah ke proxy berikutnya.
+      const rotated = fp.proxies.length > 1 && attempt < fp.proxies.length - 1 && (await rotateProxy(ctx))
+      if (!rotated) throw error
+      await login.context?.close().catch(() => {})
+      terminalProgress(2, 'Proxy gagal, mencoba proxy berikutnya', 'running')
+      continue
+    }
+    if (!response?.ok()) throw new Error('halaman login tidak merespons normal')
+    break
+  }
   terminalProgress(2, 'Beranda terbuka, mencari tombol Log in')
   if (DEBUG) await sendShot(ctx, 'Debug · beranda')
-  await openAuthDialog(page)
-  await applyMode(page, login.mode)
+  await openAuthDialog(login.page)
+  await applyMode(login.page, login.mode)
   terminalProgress(3, 'Modal auth terbuka, mengisi email')
-  await enterEmail(page)
-  await enterPassword(page)
-  await agreeTerms(page, login.mode)
+  await enterEmail(login.page)
+  await enterPassword(login.page)
+  await agreeTerms(login.page, login.mode)
+}
+
+// Proses ulang selalu dimulai dari profil browser kosong: folder sesi dihapus, Chromium
+// dijalankan ulang, lalu login/daftar dikerjakan dari awal (bukan melanjutkan sisa sesi).
+async function restartSession(ctx) {
+  const login = ctx.session.login
+  const fs = await import('node:fs/promises')
+  await login.context?.close().catch(() => {})
+  login.context = null
+  login.page = null
+  if (login.dir) {
+    await fs.rm(login.dir, { recursive: true, force: true })
+      .catch(error => say('folder sesi lama tidak bisa dihapus: ' + String(error.message || error).slice(0, 60)))
+    await fs.mkdir(login.dir, { recursive: true })
+  }
+  login.retries = login.retries || 0
+  login.attempt = 0
+  await startSession(ctx)
 }
 
 async function openLogin(ctx) {
@@ -508,6 +645,19 @@ async function authNotice(page) {
   return page.evaluate(s => [...document.querySelectorAll(s)].map(p => (p.textContent || '').trim()).filter(Boolean).join(' | ').slice(0, 300), sel.notice).catch(() => '')
 }
 
+// Modal yang masih terbuka bisa berisi permintaan verifikasi email: akunnya sudah
+// dibuat tetapi belum aktif, jadi bukan berarti form gagal.
+async function dialogText(page) {
+  if (typeof page.evaluate !== 'function') return ''
+  return page.evaluate(s => ((document.querySelector(s)?.innerText) || '').replace(/\s+/g, ' ').slice(0, 600), sel.dialog).catch(() => '')
+}
+
+async function verifyPrompt(page) {
+  const text = await dialogText(page)
+  const found = String(text || '').match(VERIFY_RE)
+  return found ? found[0].trim() : ''
+}
+
 async function checkOutcome(ctx, page) {
   if (await page.locator(sel.otp).first().isVisible().catch(() => false)) {
     ctx.session.login.step = 'otp'
@@ -544,7 +694,41 @@ async function checkOutcome(ctx, page) {
     await success(ctx)
     return 'success'
   }
+  const verify = await verifyPrompt(page)
+  if (verify) {
+    ctx.session.login.step = 'verify'
+    ctx.session.login.notice = verify
+    ctx.session.account = 'manual'
+    terminalProgress(4, 'Situs meminta verifikasi email', 'running')
+    await sendShot(ctx, '📧 Akun dibuat, situs minta verifikasi email:\n' + verify +
+      '\nBuka inbox ' + ctx.session.login.email + ' (cek juga folder spam), klik tautan verifikasinya, lalu tekan Sudah login.', Markup.inlineKeyboard([
+      [Markup.button.callback('Sudah login', 'account_done')],
+      [Markup.button.callback('Coba isi ulang', 'account_refill')],
+      [Markup.button.callback('Batal', 'account_cancel')]
+    ]))
+    return 'verify'
+  }
   return 'tetap'
+}
+
+// Situs tidak mengubah URL dan kadang butuh puluhan detik untuk menjawab (validasi
+// akun, kirim email). Periksa berulang sampai ada tanda pasti atau batas waktu habis.
+async function waitForResult(ctx, page) {
+  const started = Date.now()
+  const deadline = started + RESULT_TIMEOUT
+  let told = false
+  for (;;) {
+    const outcome = await checkOutcome(ctx, page)
+    if (outcome !== 'tetap') return outcome
+    const now = Date.now()
+    if (now >= deadline) return 'tetap'
+    if (!told && now - started > 15000 && ctx.session.login?.messageId) {
+      told = true
+      await ctx.telegram.editMessageText(ctx.chat.id, ctx.session.login.messageId, undefined,
+        '🔐 Memeriksa halaman… situs masih memproses. Bot menunggu sampai ada tanda pasti.', formKeyboard()).catch(() => {})
+    }
+    await sleep(POLL_MS)
+  }
 }
 
 async function submitForm(ctx) {
@@ -556,22 +740,24 @@ async function submitForm(ctx) {
     await agreeTerms(login.page, login.mode)
     await submit(login.page)
     await login.page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {})
-    await new Promise(resolve => setTimeout(resolve, 1500))
+    await sleep(1200)
     login.step = 'check'
-    const outcome = await checkOutcome(ctx, login.page)
+    const outcome = await waitForResult(ctx, login.page)
     if (outcome === 'retry' && login.retries < 3) {
       login.retries += 1
-      await login.context?.close().catch(() => {})
-      await startSession(ctx)
+      // Sesi lama dibuang dulu: profil browser baru membuat situs tidak mengenali
+      // bot yang sama, lalu login/daftar diulang dari awal dengan proxy berikutnya.
+      await restartSession(ctx)
       await ctx.telegram.editMessageText(ctx.chat.id, login.messageId, undefined, loginText('filled'), formKeyboard()).catch(() => {})
       continue
     }
-    if (outcome === 'otp' || outcome === 'error' || outcome === 'success') return
+    if (outcome === 'otp' || outcome === 'error' || outcome === 'success' || outcome === 'verify') return
     if (outcome === 'tetap' || outcome === 'retry') {
       login.step = 'manual'
       ctx.session.account = 'manual'
       terminalProgress(4, 'Hasil form tidak pasti', 'failed')
-      return sendShot(ctx, '❓ Tidak ada OTP dan tidak terdeteksi berhasil.\nPeriksa layar di atas. Kirim OTP bila situs ternyata memintanya, atau tekan Coba isi ulang.', Markup.inlineKeyboard([
+      return sendShot(ctx, '❓ Situs belum memberi jawaban yang jelas setelah ' + Math.round(RESULT_TIMEOUT / 1000) +
+        ' detik: tidak ada OTP, tidak ada pesan berhasil, dan modal login masih terbuka.\nPeriksa layar di atas. Bila tombolnya masih berputar, tunggu sebentar lalu tekan Coba isi ulang — bot akan menghapus sesi browser dan mengulang login/daftar dari awal.', Markup.inlineKeyboard([
         [Markup.button.callback('Coba isi ulang', 'account_refill')],
         [Markup.button.callback('Sudah login', 'account_done')],
         [Markup.button.callback('Batal', 'account_cancel')]
@@ -584,7 +770,7 @@ async function submitForm(ctx) {
 async function sendOtp(ctx, code) {
   const login = ctx.session.login
   login.attempt = login.attempt || 0
-  if (login.attempt > OTP_MAX) return ctx.reply('Batas ' + OTP_MAX + ' kali kirim OTP tercapai. Kirim /batal lalu ulang Set Akun.', menu)
+  if (login.attempt >= OTP_MAX) return ctx.reply('Batas ' + OTP_MAX + ' kali kirim OTP tercapai. Kirim /batal lalu ulang Set Akun.', menu)
   await ctx.deleteMessage().catch(() => {})
   login.step = 'submit'
   ctx.session.account = 'otp'
@@ -594,13 +780,13 @@ async function sendOtp(ctx, code) {
   await typeInto(login.page, sel.otp, code, 'otp')
   await submit(login.page)
   await login.page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {})
-  await new Promise(resolve => setTimeout(resolve, 1500))
-  const outcome = await checkOutcome(ctx, login.page)
+  await sleep(1200)
+  const outcome = await waitForResult(ctx, login.page)
   if (outcome === 'otp') {
     login.attempt += 1
     return
   }
-  if (outcome === 'error' || outcome === 'success') return
+  if (outcome === 'error' || outcome === 'success' || outcome === 'verify') return
   if (outcome === 'tetap') {
     login.attempt += 1
     if (login.attempt >= OTP_MAX) {
@@ -764,15 +950,13 @@ bot.action('account_refill', async ctx => {
     login.attempt = 0
     login.step = 'open'
     ctx.session.account = 'login'
-    await login.page.goto(loginUrl.href, { waitUntil: 'domcontentloaded', timeout: 30000 })
-    await openAuthDialog(login.page)
-    await applyMode(login.page, login.mode)
-    await enterEmail(login.page)
-    await enterPassword(login.page)
-    await agreeTerms(login.page, login.mode)
+    await ctx.reply('🔁 Mengulang dari awal: folder sesi browser dihapus, Chromium dijalankan ulang, lalu login/daftar diisi kembali.')
+    // Bukan sekadar memuat ulang halaman: sesi lama dibuang supaya situs tidak
+    // mengenali browser yang sama dan alurnya benar-benar mulai dari nol.
+    await restartSession(ctx)
     login.step = 'filled'
     await ctx.telegram.editMessageText(ctx.chat.id, login.messageId, undefined, loginText('filled'), formKeyboard()).catch(() => {})
-    return sendShot(ctx, '🔁 Form diisi ulang (mode ' + modeLabel() + '). Tekan Kirim form.', formKeyboard())
+    return sendShot(ctx, '🔁 Sesi browser baru dibuat dan form diisi ulang (mode ' + modeLabel() + '). Tekan Kirim form.', formKeyboard())
   } catch (error) {
     say(String(error))
     return sendShot(ctx, '❌ Isi ulang gagal: ' + String(error.message || error).slice(0, 120), formKeyboard())
