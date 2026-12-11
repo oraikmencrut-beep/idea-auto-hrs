@@ -535,11 +535,12 @@ async function shot(page) {
 }
 
 // Butir 13.C: bendera Chromium hemat CPU/RAM untuk container kecil (3 GB / 180%).
-// --disable-gpu menghindari inisialisasi GPU yang tidak ada; js-flags membatasi
-// memori render; --single-process dihindari karena membuat Chromium mudah mati.
+// --disable-gpu dan --disable-software-rasterizer sengaja tidak dipakai: keduanya
+// mematikan SwiftShader sehingga WebGL hilang total — penanda server yang jelas.
+// Diuji di container ini: dengan keduanya getContext('webgl') null, tanpanya
+// ANGLE (SwiftShader) hidup. --single-process juga dihindari karena Chromium
+// jadi mudah mati.
 const CHEAP_FLAGS = [
-  '--disable-gpu',
-  '--disable-software-rasterizer',
   '--disable-extensions',
   '--disable-background-networking',
   '--disable-component-update',

@@ -168,12 +168,13 @@ class FakeBrowser {
 }
 
 export const chromium = {
-  async launch() { return new FakeBrowser() },
+  async launch(options) { globalThis.__stubLaunch = options; return new FakeBrowser() },
   // Meniru Playwright asli: path wajib string, kalau undefined keluar TypeError yang sama.
-  async launchPersistentContext(dir) {
+  async launchPersistentContext(dir, options) {
     if (typeof dir !== 'string' || !dir) {
       throw new TypeError("browserType.launchPersistentContext: The 'path' argument must be of type string. Received " + (dir === undefined ? 'undefined' : typeof dir))
     }
+    globalThis.__stubLaunch = options
     globalThis.__stubContextDir = dir
     return new FakeBrowser(dir)
   }
@@ -486,6 +487,23 @@ await scenario('folder sesi dikirim sebagai string ke launchPersistentContext', 
   assert.equal(fresh.login.chatId, 12345)
   assert.ok(!link.replies.some(r => r.includes('Gagal membuka halaman login')), link.replies.join(' / '))
   assert.ok(link.replies.some(r => r.includes('🔐 Login dari VPS')))
+})
+
+// Regresi: --disable-gpu + --disable-software-rasterizer mematikan SwiftShader sehingga
+// getContext('webgl') null — pola server yang jelas. Diuji di container tanpa GPU:
+// dengan keduanya WebGL null, tanpanya ANGLE/SwiftShader hidup.
+await scenario('bendera Chromium tidak mematikan WebGL', async () => {
+  const fresh = session()
+  const link = makeCtx(fresh)
+  visible('email,password')
+  await bot.registry.hears.get('Set Akun')(link)
+  link.message = { text: 'akun.uji@example.com|rahasia123', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  const args = globalThis.__stubLaunch?.args || []
+  assert.ok(!args.includes('--disable-gpu'), args.join(' '))
+  assert.ok(!args.includes('--disable-software-rasterizer'), args.join(' '))
+  assert.ok(args.includes('--enable-unsafe-swiftshader'), args.join(' '))
+  assert.ok(args.includes('--use-angle=swiftshader'), args.join(' '))
 })
 
 await scenario('ganti mode ke Daftar mengisi ulang form dan mencentang persetujuan', async () => {
@@ -964,7 +982,7 @@ for (const name of [...results.keys()]) {
 
 test('seluruh skenario handler selesai tanpa error', () => {
   assert.equal(run.status, 0, run.out)
-  assert.equal(results.size, 54, 'jumlah skenario berubah:\n' + run.out)
+  assert.equal(results.size, 55, 'jumlah skenario berubah:\n' + run.out)
 })
 
 // Batas keamanan URL: hanya HTTPS resmi idea.ai yang diterima.
