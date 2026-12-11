@@ -1026,6 +1026,117 @@ async function precheckProxy(ctx) {
   await edit('🌐 Proxy ' + label + ' login ke idea.ai dengan negara ' + result.country + ' (IP ' + result.ip + ').' + mismatch)
 }
 
+// ── Diagnostik read-only: apa yang bisa dilihat situs dari browser ini ───────
+// Tidak mengubah sidik jari, proxy, sesi, atau pengaturan. Satu pesan, diedit.
+const DIAG_PROBE = () => {
+  const out = {}
+  const nav = navigator
+  out.userAgent = nav.userAgent
+  out.webdriver = String(nav.webdriver)
+  out.platform = nav.platform
+  out.languages = (nav.languages || []).join(', ')
+  out.cores = nav.hardwareConcurrency
+  out.memory = nav.deviceMemory || null
+  out.plugins = nav.plugins ? nav.plugins.length : 0
+  out.pluginItem = !!(nav.plugins && typeof nav.plugins.item === 'function')
+  out.uaData = nav.userAgentData && nav.userAgentData.brands
+    ? nav.userAgentData.brands.map(brand => brand.brand + ' ' + brand.version).join(', ')
+    : null
+  out.screen = screen.width + 'x' + screen.height
+  out.avail = screen.availWidth + 'x' + screen.availHeight
+  out.viewport = innerWidth + 'x' + innerHeight
+  out.outer = outerWidth + 'x' + outerHeight
+  out.dpr = window.devicePixelRatio
+  out.chrome = !!(window.chrome && window.chrome.runtime)
+  out.tz = Intl.DateTimeFormat().resolvedOptions().timeZone
+  out.offset = new Date().getTimezoneOffset()
+  try {
+    const gl = document.createElement('canvas').getContext('webgl')
+    if (gl) {
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info')
+      out.glVendor = gl.getParameter(gl.VENDOR)
+      out.glRenderer = gl.getParameter(gl.RENDERER)
+      out.glUnmasked = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null
+      out.glMaxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE)
+    }
+  } catch {}
+  try {
+    out.audio = new (window.AudioContext || window.webkitAudioContext)().sampleRate
+  } catch {}
+  return out
+}
+
+function diagText(fp, label, probe, trace) {
+  const lines = ['🔍 Diagnostik browser', 'Proxy: ' + label]
+  if (trace?.country) lines.push('Negara keluar: ' + trace.country + ' · IP ' + trace.ip)
+  else if (trace?.error) lines.push('⚠️ Koneksi proxy: ' + trace.error)
+  else lines.push('Negara keluar: tidak terbaca')
+  if (!probe) {
+    lines.push('Profil browser: tidak terbaca')
+    return lines.join('\n')
+  }
+  lines.push('Zona waktu browser: ' + probe.tz + ' (offset ' + probe.offset + ')')
+  lines.push('UA: ' + String(probe.userAgent).slice(0, 120))
+  lines.push('webdriver: ' + (probe.webdriver === 'undefined' ? 'tidak ada ✓' : probe.webdriver))
+  lines.push('Client Hints: ' + (probe.uaData || '❌ tidak ada'))
+  lines.push('platform: ' + probe.platform + ' · cpu ' + probe.cores + ' · memori ' + probe.memory + ' GB')
+  lines.push('plugins: ' + probe.plugins + ' · item(): ' + (probe.pluginItem ? 'ada ✓' : '❌ tidak ada'))
+  lines.push('Layar ' + probe.screen + ' · avail ' + probe.avail + ' · viewport ' + probe.viewport + ' · outer ' + probe.outer)
+  lines.push('WebGL: ' + (probe.glUnmasked || probe.glRenderer || 'tidak ada') + ' · maks tekstur ' + (probe.glMaxTex || '?'))
+  lines.push('Audio: ' + (probe.audio || '?') + ' Hz · chrome.runtime: ' + (probe.chrome ? 'ada ✓' : 'tidak ada'))
+  const issues = []
+  if (/HeadlessChrome/i.test(String(probe.userAgent))) issues.push('build Chromium jatuh ke headless shell (UA memuat HeadlessChrome) — jalankan npx playwright install chromium di server')
+  if (!probe.uaData) issues.push('Client Hints tidak ada — penanda headless yang kuat')
+  if (probe.webdriver !== 'undefined') issues.push('navigator.webdriver tidak tersembunyi')
+  if (!probe.pluginItem) issues.push('plugins bukan PluginArray asli')
+  if (probe.screen !== probe.viewport || probe.outer === probe.viewport) issues.push('layar = viewport (pola headless)')
+  if (/SwiftShader|llvmpipe|software/i.test(String(probe.glUnmasked || probe.glRenderer))) issues.push('renderer software (container tanpa GPU) — konsisten, tapi khas server')
+  if (trace?.country && COUNTRY_TZ[trace.country] && COUNTRY_TZ[trace.country] !== probe.tz) issues.push('zona waktu browser tidak cocok dengan negara proxy')
+  if (trace?.error) issues.push('proxy bermasalah: ' + trace.error)
+  lines.push('', issues.length
+    ? 'Hasil: ' + issues.length + ' hal perlu diperhatikan\n- ' + issues.join('\n- ')
+    : 'Hasil: tidak ada kontradiksi konfigurasi yang terlihat.')
+  return lines.join('\n')
+}
+
+async function runDiagnostics(ctx) {
+  if (ctx.chat?.type !== 'private') return
+  const fp = await fingerprint(ctx)
+  const entry = fp.proxies?.[fp.active]
+  const label = entry ? entry.label + ' (#' + (fp.active + 1) + '/' + fp.proxies.length + ')' : 'tanpa proxy'
+  const card = await ctx.reply('🔍 Diagnostik…\nMembuka browser sementara (proxy: ' + label + ', zona waktu: ' + fp.tz + ')').catch(() => null)
+  if (!card?.message_id) return
+  const edit = text => ctx.telegram.editMessageText(ctx.chat.id, card.message_id, undefined, text).catch(() => {})
+  await runBrowserJob(ctx, 'Diagnostik', async () => {
+    const proxy = proxyOf(fp)
+    const options = { ...LAUNCH_OPTIONS, timezoneId: fp.tz || LAUNCH_OPTIONS.timezoneId, ...(proxy ? { proxy } : {}) }
+    let browser
+    try {
+      browser = trackBrowser(await chromium.launch(BROWSER_CHANNEL ? { ...options, channel: BROWSER_CHANNEL } : options))
+    } catch (error) {
+      await edit('⚠️ Diagnostik gagal membuka browser: ' + String(error.message || error).slice(0, 160))
+      return
+    }
+    try {
+      const page = await browser.newPage()
+      const probe = typeof page.evaluate === 'function' ? await page.evaluate(DIAG_PROBE).catch(() => null) : null
+      let trace = null
+      try {
+        const response = await page.goto(TRACE_URL.href, { waitUntil: 'domcontentloaded', timeout: 20000 })
+        const body = typeof response?.text === 'function' ? await response.text() : ''
+        const fields = Object.fromEntries(String(body).split('\n').map(line => line.split('='))
+          .filter(part => part.length === 2).map(([key, value]) => [key.trim(), value.trim()]))
+        trace = { country: fields.loc || null, ip: fields.ip || '?' }
+      } catch (error) {
+        trace = { error: String(error.message || error).slice(0, 120) }
+      }
+      await edit(diagText(fp, label, probe, trace))
+    } finally {
+      await browser.close().catch(() => {})
+    }
+  }).catch(error => edit('⚠️ Diagnostik gagal: ' + String(error.message || error).slice(0, 160)))
+}
+
 async function openLogin(ctx) {
   const login = ctx.session.login
   login.step = 'open'
@@ -1342,7 +1453,8 @@ bot.hears('Set VCC', ctx => {
 function fpKeyboard() {
   return Markup.inlineKeyboard([
     [Markup.button.callback('Atur zona waktu', 'fp_tz'), Markup.button.callback('Tambah proxy', 'fp_proxy')],
-    [Markup.button.callback('Proxy berikutnya', 'fp_next'), Markup.button.callback('Hapus semua proxy', 'fp_clear')]
+    [Markup.button.callback('Proxy berikutnya', 'fp_next'), Markup.button.callback('Hapus semua proxy', 'fp_clear')],
+    [Markup.button.callback('🔍 Diagnostik', 'fp_diag')]
   ])
 }
 
@@ -1389,6 +1501,11 @@ bot.action('fp_clear', async ctx => {
   fp.active = 0
   await saveFingerprint(ctx.chat.id, fp)
   return ctx.reply('Daftar proxy dihapus. Browser kembali berjalan tanpa proxy.')
+})
+
+bot.action('fp_diag', async ctx => {
+  await ctx.answerCbQuery()
+  return runDiagnostics(ctx)
 })
 
 bot.action('ready_card', async ctx => {

@@ -333,6 +333,22 @@ await scenario('Zona waktu mengikuti negara proxy yang berbeda (DE -> Asia/Tokyo
   }
 })
 
+await scenario('Diagnostik melaporkan negara proxy dalam satu pesan yang diedit', async () => {
+  const diagState = session({
+    fp: { tz: 'Europe/Berlin', active: 0, proxies: [{ server: 'http://res-id:gp_x@1.2.3.4:8080', label: '1.2.3.4:8080', username: 'res-id', password: 'gp_x' }] }
+  })
+  const diagCtx = makeCtx(diagState, { chat: { id: 555001, type: 'private' } })
+  globalThis.__traceCountry = 'DE'
+  try {
+    await bot.registry.action.get('fp_diag')(diagCtx)
+  } finally {
+    delete globalThis.__traceCountry
+  }
+  assert.ok(diagCtx.replies.some(r => r.includes('🔍 Diagnostik…')), 'balasan: ' + diagCtx.replies.join(' | '))
+  assert.ok(diagCtx.replies.some(r => r.includes('🔍 Diagnostik browser') && r.includes('Negara keluar: DE')),
+    'balasan: ' + diagCtx.replies.join(' | '))
+})
+
 const state = session()
 const ctx = makeCtx(state)
 
@@ -900,7 +916,7 @@ for (const name of [...results.keys()]) {
 
 test('seluruh skenario handler selesai tanpa error', () => {
   assert.equal(run.status, 0, run.out)
-  assert.equal(results.size, 51, 'jumlah skenario berubah:\n' + run.out)
+  assert.equal(results.size, 52, 'jumlah skenario berubah:\n' + run.out)
 })
 
 // Batas keamanan URL: hanya HTTPS resmi idea.ai yang diterima.
