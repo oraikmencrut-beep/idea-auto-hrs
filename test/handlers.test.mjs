@@ -834,9 +834,11 @@ function spawn(file, env = {}) {
   const out = spawnSync('node', ['--import', join(WORK, 'hooks.mjs'), join(WORK, file)], {
     cwd: WORK,
     // Penantian hasil form dipersingkat: yang diuji logikanya, bukan durasi tunggu.
-    env: { ...process.env, BOT_TOKEN: TOKEN, IDEA_RESULT_TIMEOUT_S: '0', IDEA_TURNSTILE_WAIT_S: '0', IDEA_DATA_BACKUP_DIR: join(WORK, 'backup'), IDEA_JOB_TIMEOUT_MIN: '0.05', ...env },
+    // Batas job 12 detik: cukup di atas jeda pengetikan human-like, tapi tetap jauh
+    // di bawah 15 menit sehingga skenario "job menggantung" cepat selesai.
+    env: { ...process.env, BOT_TOKEN: TOKEN, IDEA_RESULT_TIMEOUT_S: '0', IDEA_TURNSTILE_WAIT_S: '0', IDEA_DATA_BACKUP_DIR: join(WORK, 'backup'), IDEA_JOB_TIMEOUT_MIN: '0.2', ...env },
     encoding: 'utf8',
-    timeout: 120000
+    timeout: 180000
   })
   return { status: out.status, out: (out.stdout || '') + (out.stderr || '') }
 }
