@@ -99,6 +99,11 @@ class FakePage {
   url() { return process.env.STUB_URL || 'https://www.idea.ai/' }
   on() {}
   async goto() {
+    // Tunnel gagal sekali (proxy mati), percobaan berikutnya tanpa proxy berhasil.
+    if (process.env.STUB_TUNNEL_FAIL === '1') {
+      stubState.tunnel = (stubState.tunnel || 0) + 1
+      if (stubState.tunnel === 1) throw new Error('page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://www.idea.ai/')
+    }
     if (process.env.STUB_GOTO_FAIL === '1') return { ok: () => false, status: () => 500 }
     return { ok: () => true, status: () => 200 }
   }
@@ -746,6 +751,23 @@ await scenario('token Cloudflare muncul belakangan, form dikirim ulang sekali ta
   assert.equal(fresh.fp?.active || 0, 0)
 })
 
+await scenario('proxy menolak koneksi (ERR_TUNNEL): bot lanjut tanpa proxy dan memberi tahu', async () => {
+  const fresh = session()
+  const link = makeCtx(fresh)
+  visible('email,password') 
+  await bot.registry.action.get('fp_proxy')(link)
+  link.message = { text: 'http://127.0.0.1:9', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  await bot.registry.hears.get('Set Akun')(link)
+  process.env.STUB_TUNNEL_FAIL = '1'
+  link.message = { text: 'akun.uji@example.com|rahasia123', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  delete process.env.STUB_TUNNEL_FAIL
+  assert.ok(link.replies.some(r => r.includes('menolak koneksi') && r.includes('TANPA proxy')), link.replies.join(' / '))
+  assert.equal(fresh.login.directFallback, true, 'fallback tanpa proxy tidak dipakai')
+  assert.equal(fresh.login.step !== 'error', true, link.replies.join(' / '))
+})
+
 for (const timer of timers) clearInterval(timer)
 for (const line of results) console.log('RESULT ' + JSON.stringify(line))
 process.exit(0)
@@ -787,7 +809,7 @@ for (const name of [...results.keys()]) {
 
 test('seluruh skenario handler selesai tanpa error', () => {
   assert.equal(run.status, 0, run.out)
-  assert.equal(results.size, 45, 'jumlah skenario berubah:\n' + run.out)
+  assert.equal(results.size, 46, 'jumlah skenario berubah:\n' + run.out)
 })
 
 // Batas keamanan URL: hanya HTTPS resmi idea.ai yang diterima.

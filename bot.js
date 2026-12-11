@@ -29,6 +29,8 @@ const AUTH_MODE = process.env.IDEA_AUTH_MODE === 'register' ? 'register' : 'logi
 const AUTH_ERROR_RE = /(incorrect|wrong password|not registered|no account|already (?:registered|exists|in use)|invalid|opps|something went wrong|required|at least \d+|too short|blocked|suspended|could ?n[o']t|could not)/i
 // Situs menolak bukan karena kredensial, tapi karena proteksi anti-bot (reCAPTCHA/Cloudflare).
 const HUMAN_CHECK_RE = /(verify that you are human|verify you are human|are you human|unusual traffic|captcha)/i
+// Proxy mati atau kredensialnya salah muncul sebagai error tunnel Chromium, bukan error situs.
+const PROXY_TUNNEL_RE = /(ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED|ERR_SOCKS_CONNECTION_FAILED|ERR_INVALID_AUTH_CREDENTIALS|ERR_MANDATORY_PROXY_CONFIGURATION_FAILED|ERR_PROXY_AUTH_UNSUPPORTED)/i
 // Chromium headless bawaan menuliskan "HeadlessChrome" di user agent dan itu langsung
 // ditandai bot. Channel "chromium" memakai headless baru dengan profil yang lebih wajar.
 const BROWSER_CHANNEL = process.env.IDEA_BROWSER_CHANNEL === 'none' ? '' : (process.env.IDEA_BROWSER_CHANNEL || 'chromium')
@@ -662,13 +664,28 @@ async function startSession(ctx) {
       response = await page.goto(loginUrl.href, { waitUntil: 'domcontentloaded', timeout: 30000 })
     } catch (error) {
       // Proxy yang sudah mati membuat beranda tidak terbuka; pindah ke proxy berikutnya.
+      const tunnel = PROXY_TUNNEL_RE.test(String(error.message || error))
       const rotated = fp.proxies.length > 1 && attempt < fp.proxies.length - 1 && (await rotateProxy(ctx))
-      if (!rotated) throw error
-      await login.context?.close().catch(() => {})
-      terminalProgress(2, 'Proxy gagal, mencoba proxy berikutnya', 'running')
-      continue
-    }
-    if (!response?.ok()) throw new Error('halaman login tidak merespons normal')
+      if (rotated) {
+        await login.context?.close().catch(() => {})
+        terminalProgress(2, 'Proxy gagal, mencoba proxy berikutnya', 'running')
+        continue
+      }
+      if (tunnel && fp.proxies.length && !login.directFallback) {
+        // Proxy terakhir juga menolak koneksi (kuota habis atau kredensial salah). Daftar
+        // proxy pengguna tidak dihapus; hanya sesi ini yang lanjut tanpa proxy supaya
+        // Set Akun tidak berhenti total.
+        login.directFallback = true
+        const label = fp.proxies[fp.active]?.label || 'proxy'
+        fp.proxies = []
+        fp.active = 0
+        await login.context?.close().catch(() => {})
+        terminalProgress(2, 'Proxy tidak bisa dihubungi, lanjut tanpa proxy', 'running')
+        await ctx.reply('⚠️ Proxy ' + label + ' menolak koneksi (kuota habis atau kredensial salah). Sesi ini dilanjutkan TANPA proxy; daftar proxy Anda tetap tersimpan.').catch(() => {})
+        continue
+      }
+      throw error
+    }    if (!response?.ok()) throw new Error('halaman login tidak merespons normal')
     break
   }
   terminalProgress(2, 'Beranda terbuka, mencari tombol Log in')
@@ -1211,7 +1228,11 @@ bot.on('text', async ctx => {
     say(String(error))
     await closeLogin(ctx)
     ctx.session.account = 'manual'
-    return ctx.reply('❌ Gagal membuka halaman login: ' + String(error.message || error).slice(0, 140) + '\nCoba Set Akun lagi atau isi selector di .env.', menu)
+    const raw = String(error.message || error)
+    if (PROXY_TUNNEL_RE.test(raw)) {
+      return ctx.reply('❌ Proxy menolak koneksi ke idea.ai (' + raw.slice(0, 100) + ').\nPeriksa kuota/kredensial proxy di tombol Fingerprint, atau hapus proxy untuk login tanpa proxy.', menu)
+    }
+    return ctx.reply('❌ Gagal membuka halaman login: ' + raw.slice(0, 140) + '\nCoba Set Akun lagi atau isi selector di .env.', menu)
   })
 })
 
