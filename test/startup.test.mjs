@@ -195,8 +195,10 @@ test('tepat 1 listener SIGINT dan 1 SIGTERM (process.once)', () => {
   assert.match(sigint.out, /intervallistener SIGINT=1 SIGTERM=1/, sigint.out.match(/intervallistener[^\n]*/)?.[0])
 })
 
-test('timer OTP dibersihkan saat shutdown (clearInterval handle cocok)', () => {
-  assert.match(sigint.out, /clearInterval dipanggil; handle cocok=true; jumlah interval=1/, sigint.out.match(/clearInterval[^\n]*/)?.[0])
+test('timer OTP dan monitoring dibersihkan saat shutdown (clearInterval handle cocok)', () => {
+  // 2 interval terdaftar (OTP + monitor resource) dan keduanya di-clear saat SIGINT.
+  assert.match(sigint.out, /clearInterval dipanggil; handle cocok=true; jumlah interval=2/, sigint.out.match(/clearInterval[^\n]*/)?.[0])
+  assert.equal((sigint.out.match(/clearInterval dipanggil/g) || []).length, 2, sigint.out)
 })
 
 test('tepat 1 kali bot.catch terdaftar', () => {

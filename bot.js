@@ -74,6 +74,105 @@ const buttons = Markup.inlineKeyboard([
   [Markup.button.callback('Cek ulang', 'check')]
 ])
 let busy = false
+// ── Antrean job browser (butir 13.D) ─────────────────────────────────────────
+// Maksimal satu pekerjaan Chromium pada satu waktu; pekerjaan lain masuk antrean dan
+// diberi tahu. Tidak ada dua job yang memakai sesi/folder browser yang sama karena
+// kuncinya per chat id. Batas lewat env agar tidak mengasumsikan RAM panel.
+const MAX_ACTIVE_JOBS = Math.max(1, parseInt(process.env.IDEA_MAX_BROWSER_JOBS || '1', 10) || 1)
+const MAX_QUEUE = Math.max(1, parseInt(process.env.IDEA_MAX_JOB_QUEUE || '4', 10) || 1)
+// Boleh pecahan menit (mis. 0.05) supaya pengujian tidak menunggu 15 menit.
+const JOB_TIMEOUT_MS = Math.max(1000, Math.round((parseFloat(process.env.IDEA_JOB_TIMEOUT_MIN || '15') || 15) * 60000))
+const JOB_TIMEOUT_LABEL = JOB_TIMEOUT_MS >= 60000
+  ? Math.round(JOB_TIMEOUT_MS / 60000) + ' menit'
+  : Math.round(JOB_TIMEOUT_MS / 1000) + ' detik'
+const jobs = new Map() // id -> { chatId, label, startedAt }
+const queue = []       // { id, chatId, label, run, resolve, reject, timer }
+let jobSeq = 0
+
+function resourceStats() {
+  const mem = process.memoryUsage()
+  return {
+    rssMb: Math.round(mem.rss / 1048576),
+    heapMb: Math.round(mem.heapUsed / 1048576),
+    browsers: openBrowsers.size,
+    active: jobs.size,
+    queued: queue.length
+  }
+}
+
+function statsLine() {
+  const s = resourceStats()
+  return 'RSS ' + s.rssMb + ' MB · heap ' + s.heapMb + ' MB · Chromium ' + s.browsers + ' · job ' + s.active + ' aktif/' + s.queued + ' antre'
+}
+
+// Monitoring ringan: satu pencatatan tiap 60 detik ke terminal, tanpa polling berat.
+const MONITOR_INTERVAL_MS = Math.max(30000, parseInt(process.env.IDEA_MONITOR_S || '60', 10) * 1000 || 60000)
+const monitorTimer = setInterval(() => {
+  if (!jobs.size && !queue.length && !openBrowsers.size) return
+  say('[monitor] ' + statsLine())
+}, MONITOR_INTERVAL_MS)
+monitorTimer.unref?.()
+// Timer monitoring tercatat agar dihapus saat shutdown bersama timer OTP.
+const processTimers = [monitorTimer]
+
+function scheduleJob(chatId, label, run) {
+  return new Promise((resolve, reject) => {
+    if (jobs.size + queue.length >= MAX_ACTIVE_JOBS + MAX_QUEUE) {
+      reject(new Error('Server sedang sibuk: antrean penuh (' + (MAX_ACTIVE_JOBS + MAX_QUEUE) + ' job). Coba lagi sebentar.'))
+      return
+    }
+    const id = ++jobSeq
+    queue.push({ id, chatId, label, run, resolve, reject })
+    pumpJobs()
+  })
+}
+
+function pumpJobs() {
+  while (jobs.size < MAX_ACTIVE_JOBS && queue.length) {
+    const job = queue.shift()
+    job.timer = setTimeout(() => {
+      if (!jobs.has(job.id)) return
+      jobs.delete(job.id)
+      job.reject(new Error('Job ' + job.label + ' melebihi batas waktu ' + JOB_TIMEOUT_LABEL + ' dan dihentikan.'))
+      pumpJobs()
+    }, JOB_TIMEOUT_MS)
+    jobs.set(job.id, job)
+    Promise.resolve()
+      .then(() => job.run())
+      .then(value => {
+        clearTimeout(job.timer)
+        jobs.delete(job.id)
+        job.resolve(value)
+        pumpJobs()
+      }, error => {
+        clearTimeout(job.timer)
+        jobs.delete(job.id)
+        job.reject(error)
+        pumpJobs()
+      })
+  }
+}
+
+// Membatalkan job milik satu chat (mis. /batal atau proses ulang): job di antrean dan
+// job aktif sama-sama ditolak, agar panggilan yang menggantung tidak menahan slot.
+function cancelJobs(chatId) {
+  for (let i = queue.length - 1; i >= 0; i -= 1) {
+    if (queue[i].chatId === chatId) {
+      queue[i].reject(new Error('Job dibatalkan oleh user.'))
+      queue.splice(i, 1)
+    }
+  }
+  for (const job of [...jobs.values()]) {
+    if (job.chatId !== chatId) continue
+    clearTimeout(job.timer)
+    jobs.delete(job.id)
+    job.reject(new Error('Job ' + job.label + ' dibatalkan oleh user.'))
+  }
+  pumpJobs()
+}
+
+// Ekspos untuk pengujian (butir 15) tanpa mengubah perilaku runtime.
+globalThis.__helpers = { scheduleJob, cancelJobs, statsLine, resourceStats }
 // Browser/context yang sedang terbuka, ditutup lagi saat proses dihentikan.
 const openBrowsers = new Set()
 function trackBrowser(browser) {
@@ -128,6 +227,88 @@ async function humanType(field, value) {
     if (character === ' ' || Math.random() < 0.08) await humanPause(120, 380)
   }
   await humanPause(80, 220)
+}
+
+// ── Dashboard satu pesan (butir 14) ─────────────────────────────────────────
+// Setiap proses memakai satu pesan Telegram yang diedit, bukan dikirim baru. Update
+// dibatasi (throttle), MESSAGE_NOT_MODIFIED dan 429 ditangani, dan status lama tidak
+// pernah menimpa status yang lebih baru (nomor tahap naik terus).
+const EDIT_THROTTLE_MS = Math.max(800, parseInt(process.env.IDEA_EDIT_THROTTLE_MS || '1500', 10) || 1500)
+
+function telegramEdit(ctx) {
+  let pending = null
+  let lastStage = -1
+  let lastSent = 0
+  let lastError = null
+  async function flush() {
+    pending = null
+    if (!lastError) return
+    const { chatId, messageId, text, extra, isCaption } = lastError
+    lastError = null
+    return editNow(chatId, messageId, text, extra, isCaption)
+  }
+  async function editNow(chatId, messageId, text, extra, isCaption) {
+    const method = isCaption ? 'editMessageCaption' : 'editMessageText'
+    try {
+      await ctx.telegram[method](chatId, messageId, undefined, text, extra)
+      lastSent = Date.now()
+      return true
+    } catch (error) {
+      const desc = String(error.description || error.message || error)
+      // Pesan sama persis atau sudah dihapus user bukan kegagalan proses.
+      if (/message is not modified/i.test(desc)) return true
+      if (/message (?:to (?:edit|forward)|to delete|identified) not found|message can'?t be edited/i.test(desc)) return false
+      // Rate limit Telegram: tunggu retry_after, jangan spam ulang.
+      if (error.code === 429 || /too many requests/i.test(desc)) {
+        const after = Math.max(1000, (error.parameters?.retry_after || 3) * 1000)
+        lastError = { chatId, messageId, text, extra, isCaption }
+        setTimeout(flush, after).unref?.()
+        return false
+      }
+      say('edit pesan gagal: ' + desc.slice(0, 80))
+      return false
+    }
+  }
+  return {
+    async update(state, text, extra = {}) {
+      // Tahap lebih rendah (update basi yang datang terlambat) dibuang.
+      if (typeof state?.stage === 'number') {
+        if (state.stage < lastStage) return false
+        lastStage = state.stage
+      }
+      if (!state?.messageId) return false
+      if (Date.now() - lastSent < EDIT_THROTTLE_MS) {
+        lastError = { chatId: state.chatId, messageId: state.messageId, text, extra: { ...extra, disable_web_page_preview: true }, isCaption: state.isCaption }
+        return false
+      }
+      return editNow(state.chatId, state.messageId, text, { ...extra, disable_web_page_preview: true }, state.isCaption)
+    }
+  }
+}
+
+// Satu job browser untuk seluruh siklus Set Akun (buka form, OTP, kirim, isi ulang),
+// supaya folder sesi dan dashboard tidak pernah dipakai dua job bersamaan.
+async function runBrowserJob(ctx, label, run) {
+  if (ctx.chat?.type !== 'private') throw new Error('Buka chat pribadi bot.')
+  const chatId = ctx.chat.id
+  // Hanya tolak bila sesi lain benar-benar menunggu (bukan sesi job ini sendiri yang
+  // baru dibuat), atau antrean sudah penuh.
+  if (jobs.size + queue.length >= MAX_ACTIVE_JOBS + MAX_QUEUE) {
+    throw new Error('Server sedang sibuk, coba lagi sebentar. ' + statsLine())
+  }
+  return scheduleJob(chatId, label, async () => {
+    busy = true
+    try {
+      return await run()
+    } finally {
+      busy = false
+    }
+  }).catch(error => {
+    if (/antrean penuh/i.test(String(error.message || error))) {
+      throw new Error('Server sedang sibuk, coba lagi sebentar. ' + statsLine())
+    }
+    throw error
+  })
 }
 
 async function checkTrial(ctx) {
@@ -350,6 +531,23 @@ async function shot(page) {
   return page.screenshot({ timeout: 6000 }).catch(() => null)
 }
 
+// Butir 13.C: bendera Chromium hemat CPU/RAM untuk container kecil (3 GB / 180%).
+// --disable-gpu menghindari inisialisasi GPU yang tidak ada; js-flags membatasi
+// memori render; --single-process dihindari karena membuat Chromium mudah mati.
+const CHEAP_FLAGS = [
+  '--disable-gpu',
+  '--disable-software-rasterizer',
+  '--disable-extensions',
+  '--disable-background-networking',
+  '--disable-component-update',
+  '--disable-sync',
+  '--no-first-run',
+  '--mute-audio',
+  '--blink-settings=imageLoadingDefaultOnly=disabled' // hemat: gambar dimuat saat dibutuhkan saja
+].filter(flag => !String(process.env.IDEA_DISABLE_CHEAP_FLAGS || '').includes(flag.replace('--', '')))
+
+if (CHEAP_FLAGS.length) LAUNCH_OPTIONS.args = [...new Set([...(LAUNCH_OPTIONS.args || []), ...CHEAP_FLAGS])]
+
 // ── Fingerprint: zona waktu + daftar proxy, tersimpan per chat ───────────────
 // data/ bisa ikut terhapus saat panel melakukan redeploy/reinstall. Karena itu setiap
 // simpanan juga ditulis ke salinan cadangan di folder home (bertahan antar restart dan
@@ -490,9 +688,48 @@ async function launchBrowser(dir, fp) {
 }
 
 async function sendShot(ctx, caption, extra = {}) {
-  const photo = await shot(ctxSession.login.page)
+  const login = ctxSession.login
+  const photo = await shot(login?.page)
+  // Butir 14.A: bila dashboard sudah ada, potret baru dikirim sebagai edit media di
+  // pesan yang sama, bukan pesan foto tambahan yang menumpuk chat.
+  if (login?.messageId && photo) {
+    const isCaption = true
+    const edited = await editNowSafe(ctx, login, caption, extra, isCaption, photo)
+    if (edited) return
+  }
   if (!photo) return ctx.reply(caption, extra)
-  return ctx.replyWithPhoto({ source: photo, filename: 'idea.png' }, { caption, ...extra })
+  const sent = await ctx.replyWithPhoto({ source: photo, filename: 'idea.png' }, { caption, ...extra })
+  if (login && !login.messageId) login.messageId = sent.message_id
+  return sent
+}
+
+// Edit caption/media di pesan dashboard, dengan penanganan MESSAGE_NOT_MODIFIED, pesan
+// terhapus, dan 429 (retry_after). Mengembalikan true bila pesan berhasil diperbarui.
+async function editNowSafe(ctx, login, caption, extra, isCaption, photo) {
+  const method = photo ? 'editMessageMedia' : isCaption ? 'editMessageCaption' : 'editMessageText'
+  const media = photo ? { type: 'photo', media: { source: photo, filename: 'idea.png' }, caption, parse_mode: extra?.parse_mode } : undefined
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      if (photo) await ctx.telegram.editMessageMedia(ctx.chat.id, login.messageId, undefined, media, extra)
+      else await ctx.telegram[method](ctx.chat.id, login.messageId, undefined, caption, extra)
+      return true
+    } catch (error) {
+      const desc = String(error.description || error.message || error)
+      if (/message is not modified/i.test(desc)) return true
+      if (/message (?:to (?:edit|forward)|identified) not found|message can'?t be edited/i.test(desc)) {
+        // Dashboard dihapus user: kirim pesan baru supaya alur tidak buntu.
+        login.messageId = null
+        return false
+      }
+      if (error.code === 429 || /too many requests/i.test(desc)) {
+        await sleep(Math.max(1000, (error.parameters?.retry_after || 3) * 1000))
+        continue
+      }
+      say('edit pesan gagal: ' + desc.slice(0, 80))
+      return false
+    }
+  }
+  return false
 }
 
 // Chromium resmi tetap menandai dirinya lewat navigator.webdriver dan bahasa bawaan.
@@ -720,12 +957,15 @@ async function openLogin(ctx) {
   const login = ctx.session.login
   login.step = 'open'
   ctx.session.account = 'login'
-  await ctx.reply('Membuka halaman login di VPS. Progress juga terlihat di terminal.')
-  terminalProgress(1, 'Chromium persisten dijalankan')
-  await startSession(ctx)
-  terminalProgress(4, 'Email dan password terisi, siap dikirim')
-  login.messageId = (await ctx.reply(loginText('open'), formKeyboard(login.mode))).message_id
-  await ctx.telegram.editMessageText(ctx.chat.id, login.messageId, undefined, loginText('filled'), formKeyboard(login.mode))
+  // Kartu login pertama: tanpa ini editMessageText di tahap berikutnya tidak punya
+  // pesan untuk diedit dan chat tampak diam setelah email|password dikirim.
+  if (!login.messageId) {
+    const card = await ctx.reply(loginText('open'), formKeyboard()).catch(() => null)
+    if (card?.message_id) login.messageId = card.message_id
+  }
+  // Seluruh siklus Set Akun adalah satu job antrean (butir 13.D); startSession dan
+  // sisa alurnya berjalan di dalam job yang sama, bukan membuat job lagi.
+  await runBrowserJob(ctx, 'Set Akun', () => startSession(ctx))
 }
 
 function loginText(stage = ctxSession.login?.step) {
@@ -983,7 +1223,8 @@ bot.command('batal', async ctx => {
     ctx.session.fpSetup = null
     return ctx.reply('Pengaturan fingerprint dibatalkan.', menu)
   }
-  if (!ctx.session.login) return ctx.reply('Tidak ada penautan akun yang berjalan.', menu)
+  cancelJobs(ctx.chat.id)
+  if (!ctx.session.login) return ctx.reply('Tidak ada penautan akun yang berjalan.' + (queue.length ? ' ' + statsLine() : ''), menu)
   await closeLogin(ctx)
   ctx.session.account = ctx.session.email ? 'email' : false
   return ctx.reply('Penautan dibatalkan. Sesi VPS akun ini tetap tersimpan, sandi dilepas dari memori.', menu)
@@ -1178,8 +1419,9 @@ bot.action('account_cancel', async ctx => {
   if (ctx.chat?.type !== 'private') return ctx.answerCbQuery()
   await ctx.answerCbQuery()
   if (ctx.session.login) await closeLogin(ctx)
+  cancelJobs(ctx.chat.id)
   ctx.session.account = ctx.session.email ? 'email' : false
-  return ctx.reply('Penautan dibatalkan.', menu)
+  return ctx.reply('Penautan dibatalkan.' + (queue.length ? ' (' + queue.length + ' job batal dari antrean)' : ''), menu)
 })
 
 bot.on('text', async ctx => {
@@ -1279,6 +1521,8 @@ async function shutdown(signal) {
   stopping = true
   console.log('\nMenerima ' + signal + '. Menutup bot dan browser…')
   clearInterval(otpTimer)
+  for (const handle of processTimers) clearInterval(handle)
+  cancelJobs('shutdown')
   try { bot.stop(signal) } catch {}
   await Promise.all([...openBrowsers].map(browser => browser.close().catch(() => {})))
   openBrowsers.clear()

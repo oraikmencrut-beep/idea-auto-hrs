@@ -58,6 +58,9 @@ export class Telegraf {
   launch() { return Promise.resolve() }
   stop() { return this }
 }
+// Antrean job dan statistik resource, dibaca test lewat globalThis.
+globalThis.__helpers = null
+Object.defineProperty(globalThis, '__helpersSlot', { set(value) { globalThis.__helpers = value }, configurable: true })
 `)
 
 writeFileSync(join(WORK, 'playwright.mjs'), `
@@ -175,6 +178,7 @@ globalThis.setInterval = (fn, ms) => { const h = realSetInterval(fn, ms); timers
 
 await import('./bot.js')
 const bot = globalThis.__captured
+const helpers = () => globalThis.__helpers || { scheduleJob: () => Promise.reject(new Error("helpers belum siap")), cancelJobs: () => {}, statsLine: () => "" }
 const results = []
 
 function makeCtx(session, extra = {}) {
@@ -190,7 +194,14 @@ function makeCtx(session, extra = {}) {
     replyWithPhoto: async (photo, options = {}) => { replies.push(String(options.caption || '')); return { message_id: 1 } },
     answerCbQuery: async () => true,
     deleteMessage: async () => true,
-    telegram: bot.telegram
+    // Dashboard login diedit di tempat (butir 14), bukan dikirim ulang. Stub mencatat
+    // setiap edit ke replies agar teks yang dilihat user tetap bisa diuji.
+    telegram: {
+      ...bot.telegram,
+      editMessageText: async (chatId, id, extra, text) => { replies.push(String(text)); return true },
+      editMessageCaption: async (chatId, id, extra, caption) => { replies.push(String(caption)); return true },
+      editMessageMedia: async (chatId, id, extra, media) => { replies.push(String((media && media.caption) || '')); return true }
+    }
   }
 }
 
@@ -293,7 +304,7 @@ await scenario('jalur kritis: Set Akun -> email|password mengisi form login', as
   assert.equal(state.email, 'nama@example.com')
   assert.equal(state.login?.email, 'nama@example.com')
   assert.equal(state.account, 'login')
-  assert.ok(ctx.replies.some(r => r.includes('Membuka halaman login di VPS')))
+  assert.ok(ctx.replies.some(r => r.includes('🔐 Login dari VPS')))
   assert.ok(ctx.replies.some(r => r.includes('🔐 Login dari VPS')))
 })
 
@@ -768,6 +779,44 @@ await scenario('proxy menolak koneksi (ERR_TUNNEL): bot lanjut tanpa proxy dan m
   assert.equal(fresh.login.step !== 'error', true, link.replies.join(' / '))
 })
 
+// Skenario queue/monitoring diuji langsung pada modul bot (butir 15): antrean menolak
+// job kelebihan, batas env dibaca, dan /batal mengosongkan antrean.
+await scenario('antrean browser: job kelebihan ditolak, statsLine melaporkan job dan RAM', async () => {
+  const fresh = session()
+  const link = makeCtx(fresh)
+  const leaking = []
+  for (let i = 0; i < 6; i += 1) {
+    const p = helpers().scheduleJob(link.chat.id, 'uji-' + i, async () => {
+      await new Promise(resolve => setTimeout(resolve, 300))
+      return 'ok-' + i
+    })
+    if (i < 5) leaking.push(p)
+    else await assert.rejects(p, /antrean penuh|sibuk/i, 'job ke-6 harus ditolak')
+  }
+  const done = await Promise.all(leaking)
+  assert.deepEqual(done, ['ok-0', 'ok-1', 'ok-2', 'ok-3', 'ok-4'])
+  const stats = helpers().statsLine()
+  assert.ok(stats.includes('MB · heap') && stats.includes('job 0 aktif/0 antre'), 'statsLine salah: ' + stats)
+})
+
+await scenario('job yang menggantung dipotong batas waktu IDEA_JOB_TIMEOUT_MIN', async () => {
+  const fresh = session()
+  const link = makeCtx(fresh)
+  const slow = helpers().scheduleJob(link.chat.id, 'lambat', () => new Promise(() => {}))
+  await assert.rejects(slow, /melebihi batas waktu/, 'job harus dibatalkan oleh timeout')
+})
+
+await scenario('cancelJobs mengosongkan antrean untuk satu chat', async () => {
+  const fresh = session()
+  const link = makeCtx(fresh)
+  const first = helpers().scheduleJob(link.chat.id, 'a', () => new Promise(() => {}))
+  const second = helpers().scheduleJob(link.chat.id, 'b', () => 'fine').catch(error => 'ditolak: ' + error.message)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  helpers().cancelJobs(link.chat.id)
+  assert.equal((await second).includes('dibatalkan'), true, 'job antrean harus batal')
+  await assert.rejects(first, /dibatalkan/, 'job aktif yang menggantung dibatalkan timeoutnya')
+})
+
 for (const timer of timers) clearInterval(timer)
 for (const line of results) console.log('RESULT ' + JSON.stringify(line))
 process.exit(0)
@@ -785,7 +834,7 @@ function spawn(file, env = {}) {
   const out = spawnSync('node', ['--import', join(WORK, 'hooks.mjs'), join(WORK, file)], {
     cwd: WORK,
     // Penantian hasil form dipersingkat: yang diuji logikanya, bukan durasi tunggu.
-    env: { ...process.env, BOT_TOKEN: TOKEN, IDEA_RESULT_TIMEOUT_S: '0', IDEA_TURNSTILE_WAIT_S: '0', IDEA_DATA_BACKUP_DIR: join(WORK, 'backup'), ...env },
+    env: { ...process.env, BOT_TOKEN: TOKEN, IDEA_RESULT_TIMEOUT_S: '0', IDEA_TURNSTILE_WAIT_S: '0', IDEA_DATA_BACKUP_DIR: join(WORK, 'backup'), IDEA_JOB_TIMEOUT_MIN: '0.05', ...env },
     encoding: 'utf8',
     timeout: 120000
   })
@@ -809,7 +858,7 @@ for (const name of [...results.keys()]) {
 
 test('seluruh skenario handler selesai tanpa error', () => {
   assert.equal(run.status, 0, run.out)
-  assert.equal(results.size, 46, 'jumlah skenario berubah:\n' + run.out)
+  assert.equal(results.size, 49, 'jumlah skenario berubah:\n' + run.out)
 })
 
 // Batas keamanan URL: hanya HTTPS resmi idea.ai yang diterima.
