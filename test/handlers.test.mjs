@@ -101,13 +101,17 @@ class FakePage {
   constructor() { this.submitted = false; this.agreeChecked = false }
   url() { return process.env.STUB_URL || 'https://www.idea.ai/' }
   on() {}
-  async goto() {
+  async goto(target) {
+    const isTrace = String(target || '').includes('/cdn-cgi/trace')
     // Tunnel gagal sekali (proxy mati), percobaan berikutnya tanpa proxy berhasil.
-    if (process.env.STUB_TUNNEL_FAIL === '1') {
+    // Trace cek proxy tidak dihitung agar skenario ERR_TUNNEL tetap menguji login.
+    if (process.env.STUB_TUNNEL_FAIL === '1' && !isTrace) {
       stubState.tunnel = (stubState.tunnel || 0) + 1
       if (stubState.tunnel === 1) throw new Error('page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://www.idea.ai/')
     }
-    if (process.env.STUB_GOTO_FAIL === '1') return { ok: () => false, status: () => 500 }
+    if (process.env.STUB_GOTO_FAIL === '1' && !isTrace) return { ok: () => false, status: () => 500 }
+    // Cek proxy membaca /cdn-cgi/trace lewat response.text() (negara keluar proxy).
+    if (isTrace) return { ok: () => true, status: () => 200, text: async () => 'ip=203.0.113.7\\nloc=DE\\nfl=stub\\n' }
     return { ok: () => true, status: () => 200 }
   }
   locator(selector) { return locator(selector, this) }
@@ -291,6 +295,21 @@ await scenario('teks bukan email ditolak', async () => {
   await bot.registry.on.get('text')(ctx)
   assert.match(last(ctx), /Format: email\\|password/)
   assert.equal(state.login, null)
+})
+
+await scenario('Set Akun dengan proxy melaporkan negara proxy sebelum login', async () => {
+  visible('email,password')
+  const proxyState = session({
+    fp: { tz: 'Europe/Berlin', active: 0, proxies: [{ server: 'http://res-id:gp_x@1.2.3.4:8080', label: '1.2.3.4:8080', username: 'res-id', password: 'gp_x' }] }
+  })
+  const proxyCtx = makeCtx(proxyState)
+  await bot.registry.hears.get('Set Akun')(proxyCtx)
+  proxyCtx.message = { text: 'nama@example.com|rahasia123', message_id: 1 }
+  await bot.registry.on.get('text')(proxyCtx)
+  assert.ok(proxyCtx.replies.some(r => r.includes('Memeriksa proxy 1.2.3.4:8080 (#1/1)')))
+  assert.ok(proxyCtx.replies.some(r => r.includes('login ke idea.ai dengan negara DE (IP 203.0.113.7)')),
+    'balasan: ' + proxyCtx.replies.join(' | '))
+  assert.equal(proxyState.account, 'login')
 })
 
 const state = session()
@@ -860,7 +879,7 @@ for (const name of [...results.keys()]) {
 
 test('seluruh skenario handler selesai tanpa error', () => {
   assert.equal(run.status, 0, run.out)
-  assert.equal(results.size, 49, 'jumlah skenario berubah:\n' + run.out)
+  assert.equal(results.size, 50, 'jumlah skenario berubah:\n' + run.out)
 })
 
 // Batas keamanan URL: hanya HTTPS resmi idea.ai yang diterima.

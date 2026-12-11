@@ -953,6 +953,55 @@ async function restartSession(ctx) {
   await startSession(ctx)
 }
 
+// Cek proxy sebelum login: satu halaman /cdn-cgi/trace milik idea.ai sendiri dibuka
+// lewat proxy untuk membaca negara keluar (loc) dan IP-nya. Browser kecil langsung
+// ditutup; tidak menyentuh sesi login, fingerprint, atau daftar proxy pengguna.
+const TRACE_URL = new URL('/cdn-cgi/trace', url.origin)
+async function checkProxyCountry(fp) {
+  const proxy = proxyOf(fp)
+  if (!proxy) return null
+  const options = { ...LAUNCH_OPTIONS, proxy }
+  const browser = trackBrowser(await chromium.launch(BROWSER_CHANNEL ? { ...options, channel: BROWSER_CHANNEL } : options))
+  try {
+    const page = await browser.newPage()
+    const response = await page.goto(TRACE_URL.href, { waitUntil: 'domcontentloaded', timeout: 20000 })
+    if (!response?.ok()) throw new Error('trace idea.ai menjawab HTTP ' + (response?.status() || '?'))
+    const body = typeof response.text === 'function' ? await response.text() : ''
+    const fields = Object.fromEntries(String(body).split('\n')
+      .map(line => line.split('='))
+      .filter(part => part.length === 2)
+      .map(([key, value]) => [key.trim(), value.trim()]))
+    return { country: fields.loc || null, ip: fields.ip || '?' }
+  } finally {
+    await browser.close().catch(() => {})
+  }
+}
+
+// Satu pesan Telegram yang diedit: "proxy login ke idea.ai dengan negara ...".
+// Kegagalan cek tidak menghentikan login; startSession tetap menangani proxy mati.
+async function precheckProxy(ctx) {
+  const fp = await fingerprint(ctx)
+  const entry = fp.proxies?.[fp.active]
+  if (!entry) return
+  const label = entry.label + ' (#' + (fp.active + 1) + '/' + fp.proxies.length + ')'
+  const message = await ctx.reply('🌐 Memeriksa proxy ' + label + ' …').catch(() => null)
+  if (!message?.message_id) return
+  const edit = text => ctx.telegram.editMessageText(ctx.chat.id, message.message_id, undefined, text).catch(() => {})
+  let result
+  try {
+    result = await checkProxyCountry(fp)
+  } catch (error) {
+    await edit('⚠️ Cek proxy ' + label + ' gagal: ' + String(error.message || error).slice(0, 120) +
+      '\nLogin tetap dicoba dengan proxy ini; bila proxy menolak koneksi, bot memutar ke proxy berikutnya.')
+    return
+  }
+  if (!result?.country) {
+    await edit('🌐 Proxy ' + label + ' login ke idea.ai dengan negara tidak terbaca (IP ' + (result?.ip || '?') + ').')
+    return
+  }
+  await edit('🌐 Proxy ' + label + ' login ke idea.ai dengan negara ' + result.country + ' (IP ' + result.ip + ').')
+}
+
 async function openLogin(ctx) {
   const login = ctx.session.login
   login.step = 'open'
@@ -963,9 +1012,12 @@ async function openLogin(ctx) {
     const card = await ctx.reply(loginText('open'), formKeyboard()).catch(() => null)
     if (card?.message_id) login.messageId = card.message_id
   }
-  // Seluruh siklus Set Akun adalah satu job antrean (butir 13.D); startSession dan
-  // sisa alurnya berjalan di dalam job yang sama, bukan membuat job lagi.
-  await runBrowserJob(ctx, 'Set Akun', () => startSession(ctx))
+  // Seluruh siklus Set Akun adalah satu job antrean (butir 13.D); cek proxy, startSession
+  // dan sisa alurnya berjalan di dalam job yang sama, bukan membuat job lagi.
+  await runBrowserJob(ctx, 'Set Akun', async () => {
+    await precheckProxy(ctx)
+    return startSession(ctx)
+  })
 }
 
 function loginText(stage = ctxSession.login?.step) {
