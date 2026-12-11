@@ -102,6 +102,7 @@ class FakePage {
   url() { return process.env.STUB_URL || 'https://www.idea.ai/' }
   on() {}
   async goto(target) {
+    globalThis.__visited = (globalThis.__visited || []).concat(String(target || ''))
     const isTrace = String(target || '').includes('/cdn-cgi/trace')
     // Tunnel gagal sekali (proxy mati), percobaan berikutnya tanpa proxy berhasil.
     // Trace cek proxy tidak dihitung agar skenario ERR_TUNNEL tetap menguji login.
@@ -127,6 +128,10 @@ class FakePage {
   }
   // Tiga pemanggil: signedIn (arg objek), authNotice (arg selector), turnstileState (tanpa arg).
   async evaluate(fn, arg) {
+    // DIAG_PROBE membaca profil browser; dikenali dari sumber fungsinya.
+    if (/userAgentData/.test(String(fn))) {
+      return { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36', webdriver: 'false', platform: 'Win32', cores: 8, memory: 8, plugins: 5, pluginItem: true, screen: '1920x1080', avail: '1920x1040', viewport: '1440x900', outer: '1440x960', uaData: 'Chromium/Google Chrome', glUnmasked: 'ANGLE (Google, Vulkan 1.3.0)', glMaxTex: 16384, audio: 44100, chrome: true, tz: 'Europe/Berlin', offset: -60 }
+    }
     if (arg === undefined) {
       // 'late': dua bacaan pertama belum ada token (sebelum dan sesudah submit),
       // bacaan berikutnya token sudah terbentuk — memicu jalur kirim ulang.
@@ -347,6 +352,29 @@ await scenario('Diagnostik melaporkan negara proxy dalam satu pesan yang diedit'
   assert.ok(diagCtx.replies.some(r => r.includes('🔍 Diagnostik…')), 'balasan: ' + diagCtx.replies.join(' | '))
   assert.ok(diagCtx.replies.some(r => r.includes('🔍 Diagnostik browser') && r.includes('Negara keluar: DE')),
     'balasan: ' + diagCtx.replies.join(' | '))
+})
+
+await scenario('Diagnostik memakai build channel dan membaca profil setelah halaman idea.ai terbuka', async () => {
+  const diagState = session({ fp: { tz: 'Europe/Berlin', active: 0, proxies: [] } })
+  const buildCtx = makeCtx(diagState, { chat: { id: 555002, type: 'private' } })
+  globalThis.__visited = []
+  await bot.registry.action.get('fp_diag')(buildCtx)
+  const report = buildCtx.replies.find(r => r.includes('🔍 Diagnostik browser')) || ''
+  assert.ok(report.includes('Build: channel chromium'), 'laporan: ' + report)
+  assert.ok(report.includes('Client Hints: Chromium/Google Chrome'), 'laporan: ' + report)
+  assert.ok(!report.includes('Client Hints tidak ada'), 'laporan: ' + report)
+  assert.ok(!report.includes('HeadlessChrome'), 'laporan: ' + report)
+  // Chrome asli melaporkan webdriver false dan plugins berisi lima entri; keduanya
+  // tidak boleh muncul sebagai masalah.
+  assert.ok(report.includes('webdriver: false'), 'laporan: ' + report)
+  assert.ok(!report.includes('navigator.webdriver'), 'laporan: ' + report)
+  assert.ok(report.includes('plugins: 5'), 'laporan: ' + report)
+  // Probe sebelumnya jalan di about:blank, yang selalu melaporkan Client Hints hilang.
+  const visited = globalThis.__visited || []
+  const traceAt = visited.findIndex(u => u.includes('cdn-cgi/trace'))
+  assert.ok(traceAt >= 0, 'kunjungan: ' + visited.join(' | '))
+  assert.ok(visited.slice(traceAt + 1).some(u => u.includes('idea.ai')), 'kunjungan: ' + visited.join(' | '))
+  delete globalThis.__visited
 })
 
 const state = session()
@@ -916,7 +944,7 @@ for (const name of [...results.keys()]) {
 
 test('seluruh skenario handler selesai tanpa error', () => {
   assert.equal(run.status, 0, run.out)
-  assert.equal(results.size, 52, 'jumlah skenario berubah:\n' + run.out)
+  assert.equal(results.size, 53, 'jumlah skenario berubah:\n' + run.out)
 })
 
 // Batas keamanan URL: hanya HTTPS resmi idea.ai yang diterima.

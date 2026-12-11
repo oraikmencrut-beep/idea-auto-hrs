@@ -679,12 +679,17 @@ async function launchBrowser(dir, fp) {
   if (proxy) options.proxy = proxy
   if (BROWSER_CHANNEL) {
     try {
-      return await chromium.launchPersistentContext(dir, { ...options, channel: BROWSER_CHANNEL })
+      const context = await chromium.launchPersistentContext(dir, { ...options, channel: BROWSER_CHANNEL })
+      // Ditandai supaya diagnostik bisa melaporkan build mana yang benar-benar dipakai.
+      context.browserChannel = BROWSER_CHANNEL
+      return context
     } catch (error) {
       say('channel ' + BROWSER_CHANNEL + ' tidak tersedia (' + String(error.message || error).slice(0, 80) + '), memakai headless bawaan')
     }
   }
-  return chromium.launchPersistentContext(dir, options)
+  const context = await chromium.launchPersistentContext(dir, options)
+  context.browserChannel = ''
+  return context
 }
 
 async function sendShot(ctx, caption, extra = {}) {
@@ -735,12 +740,20 @@ async function editNowSafe(ctx, login, caption, extra, isCaption, photo) {
 // Chromium resmi tetap menandai dirinya lewat navigator.webdriver dan bahasa bawaan.
 // Skrip kecil ini membuat browser terbaca seperti Chrome desktop biasa.
 const STEALTH_SCRIPT = () => {
-  Object.defineProperty(navigator, 'webdriver', { get: () => undefined })
+  // Chrome sungguhan melaporkan false, bukan undefined: nilai undefined justru selisih
+  // yang bisa dibandingkan dengan Chrome asli.
+  Object.defineProperty(navigator, 'webdriver', { get: () => false })
   Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] })
-  // plugins asli: PluginArray berisi objek plugin standar Chrome Windows, bukan array
-  // angka yang tidak mungkin ada di Chrome sungguhan.
-  const pdfPlugin = Object.freeze({ name: 'Chrome PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format', length: 1 })
-  const plugins = Object.freeze([pdfPlugin, pdfPlugin, pdfPlugin])
+  // PluginArray berisi lima plugin PDF standar Chromium — nama dan urutan diambil dari
+  // browser yang sama, bukan array angka atau entri kembar yang tidak mungkin ada.
+  const plugin = (name, length) => Object.freeze({ name, filename: 'internal-pdf-viewer', description: 'Portable Document Format', length })
+  const plugins = Object.freeze([
+    plugin('PDF Viewer', 2),
+    plugin('Chrome PDF Viewer', 2),
+    plugin('Chromium PDF Viewer', 2),
+    plugin('Microsoft Edge PDF Viewer', 2),
+    plugin('WebKit built-in PDF', 2)
+  ])
   const pluginArray = Object.create(PluginArray && PluginArray.prototype || Object.prototype)
   Object.defineProperty(pluginArray, 'length', { get: () => plugins.length })
   pluginArray.item = index => plugins[index] || null
@@ -1066,8 +1079,9 @@ const DIAG_PROBE = () => {
   return out
 }
 
-function diagText(fp, label, probe, trace) {
-  const lines = ['🔍 Diagnostik browser', 'Proxy: ' + label]
+function diagText(fp, label, probe, trace, build = '') {
+  const lines = ['🔍 Diagnostik browser', 'Proxy: ' + label,
+    'Build: ' + (build ? 'channel ' + build : '❌ headless shell bawaan')]
   if (trace?.country) lines.push('Negara keluar: ' + trace.country + ' · IP ' + trace.ip)
   else if (trace?.error) lines.push('⚠️ Koneksi proxy: ' + trace.error)
   else lines.push('Negara keluar: tidak terbaca')
@@ -1085,9 +1099,16 @@ function diagText(fp, label, probe, trace) {
   lines.push('WebGL: ' + (probe.glUnmasked || probe.glRenderer || 'tidak ada') + ' · maks tekstur ' + (probe.glMaxTex || '?'))
   lines.push('Audio: ' + (probe.audio || '?') + ' Hz · chrome.runtime: ' + (probe.chrome ? 'ada ✓' : 'tidak ada'))
   const issues = []
-  if (/HeadlessChrome/i.test(String(probe.userAgent))) issues.push('build Chromium jatuh ke headless shell (UA memuat HeadlessChrome) — jalankan npx playwright install chromium di server')
+  // Headless shell menulis HeadlessChrome di UA; channel chromium dengan user agent
+  // pilihan tidak. Jadi UA yang memuat HeadlessChrome berarti opsi userAgent tidak
+  // terpakai — peluncur yang salah, bukan sekadar build headless.
+  if (!build) issues.push('channel ' + (BROWSER_CHANNEL || 'chromium') + ' tidak terpakai — jalankan npx playwright install chromium di server')
+  if (/HeadlessChrome/i.test(String(probe.userAgent))) issues.push('UA masih memuat HeadlessChrome — user agent pilihan tidak terpakai')
   if (!probe.uaData) issues.push('Client Hints tidak ada — penanda headless yang kuat')
-  if (probe.webdriver !== 'undefined') issues.push('navigator.webdriver tidak tersembunyi')
+  // Chrome sungguhan melaporkan webdriver false; true menandai otomasi, dan undefined
+  // adalah nilai yang tidak pernah ada di Chrome asli.
+  if (probe.webdriver === 'true') issues.push('navigator.webdriver true — browser terbaca sebagai otomasi')
+  if (probe.webdriver === 'undefined') issues.push('navigator.webdriver undefined — Chrome asli melaporkan false')
   if (!probe.pluginItem) issues.push('plugins bukan PluginArray asli')
   if (probe.screen !== probe.viewport || probe.outer === probe.viewport) issues.push('layar = viewport (pola headless)')
   if (/SwiftShader|llvmpipe|software/i.test(String(probe.glUnmasked || probe.glRenderer))) issues.push('renderer software (container tanpa GPU) — konsisten, tapi khas server')
@@ -1108,18 +1129,25 @@ async function runDiagnostics(ctx) {
   if (!card?.message_id) return
   const edit = text => ctx.telegram.editMessageText(ctx.chat.id, card.message_id, undefined, text).catch(() => {})
   await runBrowserJob(ctx, 'Diagnostik', async () => {
-    const proxy = proxyOf(fp)
-    const options = { ...LAUNCH_OPTIONS, timezoneId: fp.tz || LAUNCH_OPTIONS.timezoneId, ...(proxy ? { proxy } : {}) }
-    let browser
+    // Peluncur yang sama dengan sesi login: chromium.launch() mengabaikan
+    // userAgent/viewport/locale/timezoneId (itu opsi konteks), sehingga laporan lama
+    // mengukur browser mentah dan bukan yang dilihat idea.ai.
+    const fs = await import('node:fs/promises')
+    const dir = (ctx.session.dir || '.sessions/diag-' + (ctx.chat?.id || 'anon')) + '-diag'
+    await fs.mkdir(dir, { recursive: true }).catch(() => {})
+    let context
     try {
-      browser = trackBrowser(await chromium.launch(BROWSER_CHANNEL ? { ...options, channel: BROWSER_CHANNEL } : options))
+      context = trackBrowser(await launchBrowser(dir, fp))
     } catch (error) {
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => {})
       await edit('⚠️ Diagnostik gagal membuka browser: ' + String(error.message || error).slice(0, 160))
       return
     }
     try {
-      const page = await browser.newPage()
-      const probe = typeof page.evaluate === 'function' ? await page.evaluate(DIAG_PROBE).catch(() => null) : null
+      // Browser lama (dan stub test) belum tentu punya addInitScript.
+      if (typeof context.addInitScript === 'function') await context.addInitScript(STEALTH_SCRIPT).catch(() => {})
+      const page = context.pages()[0] || await context.newPage()
+      await alignClientHints(page)
       let trace = null
       try {
         const response = await page.goto(TRACE_URL.href, { waitUntil: 'domcontentloaded', timeout: 20000 })
@@ -1130,9 +1158,20 @@ async function runDiagnostics(ctx) {
       } catch (error) {
         trace = { error: String(error.message || error).slice(0, 120) }
       }
-      await edit(diagText(fp, label, probe, trace))
+      // Profil dibaca setelah halaman idea.ai terbuka: navigator.userAgentData tidak
+      // ada di about:blank, jadi probe di halaman kosong selalu melaporkan Client
+      // Hints hilang padahal browser aslinya punya.
+      let probe = null
+      try {
+        await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 30000 })
+        if (typeof page.evaluate === 'function') probe = await page.evaluate(DIAG_PROBE).catch(() => null)
+      } catch (error) {
+        if (!trace?.error) trace = { ...trace, error: String(error.message || error).slice(0, 120) }
+      }
+      await edit(diagText(fp, label, probe, trace, context.browserChannel))
     } finally {
-      await browser.close().catch(() => {})
+      await context?.close().catch(() => {})
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => {})
     }
   }).catch(error => edit('⚠️ Diagnostik gagal: ' + String(error.message || error).slice(0, 160)))
 }
