@@ -130,7 +130,9 @@ class FakePage {
   async evaluate(fn, arg) {
     // DIAG_PROBE membaca profil browser; dikenali dari sumber fungsinya.
     if (/userAgentData/.test(String(fn))) {
-      return { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36', webdriver: 'false', platform: 'Win32', cores: 8, memory: 8, plugins: 5, pluginItem: true, screen: '1920x1080', avail: '1920x1040', viewport: '1440x900', outer: '1440x960', uaData: 'Chromium/Google Chrome', glUnmasked: 'ANGLE (Google, Vulkan 1.3.0)', glMaxTex: 16384, audio: 44100, chrome: true, tz: 'Europe/Berlin', offset: -60 }
+      const probe = { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36', webdriver: 'false', platform: 'Win32', cores: 8, memory: 8, plugins: 5, pluginItem: true, screen: '1920x1080', avail: '1920x1040', viewport: '1440x900', outer: '1456x986', uaData: 'Chromium/Google Chrome', glUnmasked: 'ANGLE (Google, Vulkan 1.3.0)', glMaxTex: 16384, audio: 44100, chrome: true, tz: 'Europe/Berlin', offset: -60 }
+      if (process.env.STUB_NO_WEBGL === '1') { probe.glUnmasked = ''; probe.glMaxTex = null }
+      return probe
     }
     if (arg === undefined) {
       // 'late': dua bacaan pertama belum ada token (sebelum dan sesudah submit),
@@ -369,12 +371,30 @@ await scenario('Diagnostik memakai build channel dan membaca profil setelah hala
   assert.ok(report.includes('webdriver: false'), 'laporan: ' + report)
   assert.ok(!report.includes('navigator.webdriver'), 'laporan: ' + report)
   assert.ok(report.includes('plugins: 5'), 'laporan: ' + report)
+  // Layar desktop 1920x1080 dengan jendela 1456x986: screen dan outer tidak boleh
+  // sama dengan viewport, dan WebGL harus ada.
+  assert.ok(report.includes('Layar 1920x1080') && report.includes('outer 1456x986'), 'laporan: ' + report)
+  assert.ok(!report.includes('layar = viewport'), 'laporan: ' + report)
+  assert.ok(!report.includes('WebGL tidak ada'), 'laporan: ' + report)
   // Probe sebelumnya jalan di about:blank, yang selalu melaporkan Client Hints hilang.
   const visited = globalThis.__visited || []
   const traceAt = visited.findIndex(u => u.includes('cdn-cgi/trace'))
   assert.ok(traceAt >= 0, 'kunjungan: ' + visited.join(' | '))
   assert.ok(visited.slice(traceAt + 1).some(u => u.includes('idea.ai')), 'kunjungan: ' + visited.join(' | '))
   delete globalThis.__visited
+})
+
+await scenario('Diagnostik menandai WebGL yang hilang di container', async () => {
+  const noGlState = session({ fp: { tz: 'Europe/Berlin', active: 0, proxies: [] } })
+  const noGlCtx = makeCtx(noGlState, { chat: { id: 555004, type: 'private' } })
+  process.env.STUB_NO_WEBGL = '1'
+  try {
+    await bot.registry.action.get('fp_diag')(noGlCtx)
+  } finally {
+    delete process.env.STUB_NO_WEBGL
+  }
+  const noGlReport = noGlCtx.replies.find(r => r.includes('🔍 Diagnostik browser')) || ''
+  assert.ok(noGlReport.includes('WebGL tidak ada'), 'laporan: ' + noGlReport)
 })
 
 const state = session()
@@ -944,7 +964,7 @@ for (const name of [...results.keys()]) {
 
 test('seluruh skenario handler selesai tanpa error', () => {
   assert.equal(run.status, 0, run.out)
-  assert.equal(results.size, 53, 'jumlah skenario berubah:\n' + run.out)
+  assert.equal(results.size, 54, 'jumlah skenario berubah:\n' + run.out)
 })
 
 // Batas keamanan URL: hanya HTTPS resmi idea.ai yang diterima.

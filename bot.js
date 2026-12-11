@@ -41,7 +41,10 @@ const LAUNCH_OPTIONS = {
   locale: 'en-US',
   timezoneId: process.env.IDEA_BROWSER_TZ || 'Europe/Berlin',
   userAgent: BROWSER_UA,
-  args: ['--disable-blink-features=AutomationControlled', '--no-sandbox', '--disable-dev-shm-usage']
+  // --enable-unsafe-swiftshader: tanpa ini Chrome baru menolak WebGL di container tanpa
+  // GPU, sehingga WebGL hilang sama sekali — penanda server yang jelas.
+  args: ['--disable-blink-features=AutomationControlled', '--no-sandbox', '--disable-dev-shm-usage',
+    '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']
 }
 const OTP_TIMEOUT = Number(process.env.IDEA_OTP_TIMEOUT_MIN || 10) * 60_000
 const OTP_MAX = Number(process.env.IDEA_OTP_MAX || 3)
@@ -767,6 +770,15 @@ const STEALTH_SCRIPT = () => {
   Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 })
   window.chrome = window.chrome || { runtime: {} }
   window.chrome.app = window.chrome.app || { isInstalled: false }
+  // Headless menyamakan layar dengan viewport dan outer dengan inner; Chrome desktop
+  // tidak pernah begitu. Layar 1920x1080 datang dari CDP (alignScreen), sisanya di sini:
+  // 40px taskbar Windows dan bingkai jendela 16x86 — angka yang saling konsisten.
+  try {
+    Object.defineProperty(Screen.prototype, 'availWidth', { configurable: true, get: () => screen.width })
+    Object.defineProperty(Screen.prototype, 'availHeight', { configurable: true, get: () => (screen.height > 1040 ? screen.height - 40 : screen.height) })
+  } catch {}
+  Object.defineProperty(window, 'outerWidth', { configurable: true, get: () => innerWidth + 16 })
+  Object.defineProperty(window, 'outerHeight', { configurable: true, get: () => innerHeight + 86 })
   // WebGL tidak lagi mengaku kartu khusus: nilai palsu yang bertentangan dengan limit
   // renderer software (mis. MAX_TEXTURE_SIZE 8192 vs 16384 pada RTX 3060) lebih mudah
   // dipakai mendeteksi daripada renderer software itu sendiri. Konsistensi dulu.
@@ -796,7 +808,7 @@ const CLIENT_HINTS = {
   wow64: false
 }
 
-async function alignClientHints(page) {
+async function alignFingerprint(page) {
   const context = page?.context?.()
   if (typeof context?.newCDPSession !== 'function') return false
   try {
@@ -807,9 +819,21 @@ async function alignClientHints(page) {
       platform: 'Win32',
       userAgentMetadata: CLIENT_HINTS
     })
+    // Headless selalu melaporkan layar sebesar viewport. Layar desktop 1920x1080 ini
+    // yang membuat screen != viewport, seperti Chrome di komputer biasa.
+    await session.send('Emulation.setDeviceMetricsOverride', {
+      width: LAUNCH_OPTIONS.viewport.width,
+      height: LAUNCH_OPTIONS.viewport.height,
+      deviceScaleFactor: 1,
+      mobile: false,
+      screenWidth: 1920,
+      screenHeight: 1080,
+      positionX: 60,
+      positionY: 40
+    })
     return true
   } catch (error) {
-    say('Client Hints tidak bisa diselaraskan: ' + String(error.message || error).slice(0, 60))
+    say('Sidik jari layar/Client Hints tidak bisa diselaraskan: ' + String(error.message || error).slice(0, 60))
     return false
   }
 }
@@ -906,7 +930,7 @@ async function startSession(ctx) {
     if (typeof login.context.addInitScript === 'function') await login.context.addInitScript(STEALTH_SCRIPT).catch(() => {})
     const page = login.context.pages()[0] || await login.context.newPage()
     login.page = page
-    await alignClientHints(page)
+    await alignFingerprint(page)
     page.on('crash', () => say('page crash'))
     let response
     try {
@@ -1105,12 +1129,16 @@ function diagText(fp, label, probe, trace, build = '') {
   if (!build) issues.push('channel ' + (BROWSER_CHANNEL || 'chromium') + ' tidak terpakai — jalankan npx playwright install chromium di server')
   if (/HeadlessChrome/i.test(String(probe.userAgent))) issues.push('UA masih memuat HeadlessChrome — user agent pilihan tidak terpakai')
   if (!probe.uaData) issues.push('Client Hints tidak ada — penanda headless yang kuat')
+  // Chrome desktop selalu punya WebGL; tidak ada sama sekali berarti SwiftShader ditolak
+  // (Chrome baru butuh --enable-unsafe-swiftshader) dan itu penanda server yang jelas.
+  if (!probe.glUnmasked && !probe.glRenderer) issues.push('WebGL tidak ada — Chrome desktop selalu punya WebGL')
   // Chrome sungguhan melaporkan webdriver false; true menandai otomasi, dan undefined
   // adalah nilai yang tidak pernah ada di Chrome asli.
   if (probe.webdriver === 'true') issues.push('navigator.webdriver true — browser terbaca sebagai otomasi')
   if (probe.webdriver === 'undefined') issues.push('navigator.webdriver undefined — Chrome asli melaporkan false')
   if (!probe.pluginItem) issues.push('plugins bukan PluginArray asli')
-  if (probe.screen !== probe.viewport || probe.outer === probe.viewport) issues.push('layar = viewport (pola headless)')
+  // Sehat berarti layar dan jendela lebih besar dari viewport; sama persis = headless.
+  if (probe.screen === probe.viewport || probe.outer === probe.viewport) issues.push('layar = viewport (pola headless)')
   if (/SwiftShader|llvmpipe|software/i.test(String(probe.glUnmasked || probe.glRenderer))) issues.push('renderer software (container tanpa GPU) — konsisten, tapi khas server')
   if (trace?.country && COUNTRY_TZ[trace.country] && COUNTRY_TZ[trace.country] !== probe.tz) issues.push('zona waktu browser tidak cocok dengan negara proxy')
   if (trace?.error) issues.push('proxy bermasalah: ' + trace.error)
@@ -1147,7 +1175,7 @@ async function runDiagnostics(ctx) {
       // Browser lama (dan stub test) belum tentu punya addInitScript.
       if (typeof context.addInitScript === 'function') await context.addInitScript(STEALTH_SCRIPT).catch(() => {})
       const page = context.pages()[0] || await context.newPage()
-      await alignClientHints(page)
+      await alignFingerprint(page)
       let trace = null
       try {
         const response = await page.goto(TRACE_URL.href, { waitUntil: 'domcontentloaded', timeout: 20000 })
