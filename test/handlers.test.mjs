@@ -111,7 +111,7 @@ class FakePage {
     }
     if (process.env.STUB_GOTO_FAIL === '1' && !isTrace) return { ok: () => false, status: () => 500 }
     // Cek proxy membaca /cdn-cgi/trace lewat response.text() (negara keluar proxy).
-    if (isTrace) return { ok: () => true, status: () => 200, text: async () => 'ip=203.0.113.7\\nloc=DE\\nfl=stub\\n' }
+    if (isTrace) return { ok: () => true, status: () => 200, text: async () => 'ip=203.0.113.7\\nloc=' + (globalThis.__traceCountry || 'DE') + '\\nfl=stub\\n' }
     return { ok: () => true, status: () => 200 }
   }
   locator(selector) { return locator(selector, this) }
@@ -310,6 +310,27 @@ await scenario('Set Akun dengan proxy melaporkan negara proxy sebelum login', as
   assert.ok(proxyCtx.replies.some(r => r.includes('login ke idea.ai dengan negara DE (IP 203.0.113.7)')),
     'balasan: ' + proxyCtx.replies.join(' | '))
   assert.equal(proxyState.account, 'login')
+})
+
+await scenario('Zona waktu mengikuti negara proxy yang berbeda (DE -> Asia/Tokyo untuk JP)', async () => {
+  const jpState = session({
+    fp: { tz: 'Europe/Berlin', active: 0, proxies: [{ server: 'http://res-id:gp_x@5.6.7.8:8080', label: '5.6.7.8:8080', username: 'res-id', password: 'gp_x' }] }
+  })
+  const jpCtx = makeCtx(jpState, { chat: { id: 987654, type: 'private' } })
+  // Stub trace diarahkan ke loc=JP hanya untuk skenario ini.
+  const previous = globalThis.__traceCountry
+  globalThis.__traceCountry = 'JP'
+  try {
+    await bot.registry.hears.get('Set Akun')(jpCtx)
+    jpCtx.message = { text: 'nama@example.com|rahasia123', message_id: 1 }
+    await bot.registry.on.get('text')(jpCtx)
+    assert.ok(jpCtx.replies.some(r => r.includes('dengan negara JP') && r.includes('Zona waktu disesuaikan: Asia/Tokyo')),
+      'balasan: ' + jpCtx.replies.join(' | '))
+    assert.equal(jpState.fp.tz, 'Asia/Tokyo')
+  } finally {
+    if (previous === undefined) delete globalThis.__traceCountry
+    else globalThis.__traceCountry = previous
+  }
 })
 
 const state = session()
@@ -879,7 +900,7 @@ for (const name of [...results.keys()]) {
 
 test('seluruh skenario handler selesai tanpa error', () => {
   assert.equal(run.status, 0, run.out)
-  assert.equal(results.size, 50, 'jumlah skenario berubah:\n' + run.out)
+  assert.equal(results.size, 51, 'jumlah skenario berubah:\n' + run.out)
 })
 
 // Batas keamanan URL: hanya HTTPS resmi idea.ai yang diterima.

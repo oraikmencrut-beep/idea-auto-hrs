@@ -352,7 +352,7 @@ async function checkTrial(ctx) {
   try {
     await stage(1, 'Menjalankan Chromium')
     browser = trackBrowser(await chromium.launch())
-    page = await browser.newPage({ viewport: { width: 1100, height: 820 } })
+    page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
     await stage(2, 'Membuka halaman Idea.ai')
     const response = await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 25000 })
     if (!response?.ok()) throw new Error('page')
@@ -737,27 +737,26 @@ async function editNowSafe(ctx, login, caption, extra, isCaption, photo) {
 const STEALTH_SCRIPT = () => {
   Object.defineProperty(navigator, 'webdriver', { get: () => undefined })
   Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] })
-  Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] })
+  // plugins asli: PluginArray berisi objek plugin standar Chrome Windows, bukan array
+  // angka yang tidak mungkin ada di Chrome sungguhan.
+  const pdfPlugin = Object.freeze({ name: 'Chrome PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format', length: 1 })
+  const plugins = Object.freeze([pdfPlugin, pdfPlugin, pdfPlugin])
+  const pluginArray = Object.create(PluginArray && PluginArray.prototype || Object.prototype)
+  Object.defineProperty(pluginArray, 'length', { get: () => plugins.length })
+  pluginArray.item = index => plugins[index] || null
+  pluginArray.namedItem = name => plugins.find(plugin => plugin.name === name) || null
+  pluginArray.refresh = () => {}
+  for (const [index, plugin] of plugins.entries()) pluginArray[index] = plugin
+  Object.defineProperty(navigator, 'plugins', { get: () => pluginArray })
   Object.defineProperty(navigator, 'platform', { get: () => 'Win32' })
   Object.defineProperty(navigator, 'vendor', { get: () => 'Google Inc.' })
   Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 })
   Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 })
   window.chrome = window.chrome || { runtime: {} }
   window.chrome.app = window.chrome.app || { isInstalled: false }
-  // Container Pterodactyl tidak punya GPU: WebGL melaporkan "SwiftShader", salah satu
-  // penanda headless yang paling mudah dibaca Cloudflare. Kartu grafis biasa dipakai
-  // sebagai gantinya supaya cocok dengan user agent Windows di atas.
-  const patch = proto => {
-    if (!proto) return
-    const real = proto.getParameter
-    proto.getParameter = function (parameter) {
-      if (parameter === 37445) return 'Google Inc. (NVIDIA)'
-      if (parameter === 37446) return 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)'
-      return real.call(this, parameter)
-    }
-  }
-  patch(window.WebGLRenderingContext && WebGLRenderingContext.prototype)
-  patch(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype)
+  // WebGL tidak lagi mengaku kartu khusus: nilai palsu yang bertentangan dengan limit
+  // renderer software (mis. MAX_TEXTURE_SIZE 8192 vs 16384 pada RTX 3060) lebih mudah
+  // dipakai mendeteksi daripada renderer software itu sendiri. Konsistensi dulu.
 }
 
 // User agent Chrome Windows, tetapi Chromium di server melaporkan platform Linux dan
@@ -953,6 +952,21 @@ async function restartSession(ctx) {
   await startSession(ctx)
 }
 
+// Zona waktu IANA per kode negara ISO (Cloudflare loc). Hanya zona yang benar-benar
+// dipakai; negara lain memakai bawaan IDEA_BROWSER_TZ dan dilaporkan tidak selaras.
+const COUNTRY_TZ = {
+  DE: 'Europe/Berlin', AT: 'Europe/Vienna', CH: 'Europe/Zurich', NL: 'Europe/Amsterdam',
+  FR: 'Europe/Paris', ES: 'Europe/Madrid', IT: 'Europe/Rome', PL: 'Europe/Warsaw',
+  SE: 'Europe/Stockholm', NO: 'Europe/Oslo', DK: 'Europe/Copenhagen', FI: 'Europe/Helsinki',
+  IE: 'Europe/Dublin', PT: 'Europe/Lisbon', CZ: 'Europe/Prague', RO: 'Europe/Bucharest',
+  GB: 'Europe/London', US: 'America/New_York', CA: 'America/Toronto', BR: 'America/Sao_Paulo',
+  MX: 'America/Mexico_City', AR: 'America/Argentina/Buenos_Aires', AU: 'Australia/Sydney',
+  NZ: 'Pacific/Auckland', JP: 'Asia/Tokyo', KR: 'Asia/Seoul', IN: 'Asia/Kolkata',
+  SG: 'Asia/Singapore', HK: 'Asia/Hong_Kong', MY: 'Asia/Kuala_Lumpur', PH: 'Asia/Manila',
+  TH: 'Asia/Bangkok', VN: 'Asia/Ho_Chi_Minh', ID: 'Asia/Jakarta', TR: 'Europe/Istanbul',
+  UA: 'Europe/Kyiv', IL: 'Asia/Jerusalem', AE: 'Asia/Dubai', ZA: 'Africa/Johannesburg'
+}
+
 // Cek proxy sebelum login: satu halaman /cdn-cgi/trace milik idea.ai sendiri dibuka
 // lewat proxy untuk membaca negara keluar (loc) dan IP-nya. Browser kecil langsung
 // ditutup; tidak menyentuh sesi login, fingerprint, atau daftar proxy pengguna.
@@ -999,7 +1013,17 @@ async function precheckProxy(ctx) {
     await edit('🌐 Proxy ' + label + ' login ke idea.ai dengan negara tidak terbaca (IP ' + (result?.ip || '?') + ').')
     return
   }
-  await edit('🌐 Proxy ' + label + ' login ke idea.ai dengan negara ' + result.country + ' (IP ' + result.ip + ').')
+  // Zona waktu mengikuti negara proxy bila diketahui; perbedaan dilaporkan, bukan diam-diam.
+  const tzForCountry = COUNTRY_TZ[result.country]
+  if (tzForCountry && tzForCountry !== fp.tz) {
+    fp.tz = tzForCountry
+    await saveFingerprint(ctx.chat.id, fp).catch(() => say('gagal menyimpan fingerprint'))
+    await edit('🌐 Proxy ' + label + ' login ke idea.ai dengan negara ' + result.country + ' (IP ' + result.ip + ').' +
+      '\n⏱ Zona waktu disesuaikan: ' + tzForCountry + ' (sebelumnya ' + fp.tz + ' tidak selaras dengan negara proxy).')
+    return
+  }
+  const mismatch = !tzForCountry ? ' · zona waktu ' + fp.tz + ' belum dipetakan untuk negara ini' : ''
+  await edit('🌐 Proxy ' + label + ' login ke idea.ai dengan negara ' + result.country + ' (IP ' + result.ip + ').' + mismatch)
 }
 
 async function openLogin(ctx) {
