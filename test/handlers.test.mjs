@@ -61,6 +61,7 @@ export class Telegraf {
 `)
 
 writeFileSync(join(WORK, 'playwright.mjs'), `
+const stubState = {}
 const visible = s => {
   const list = (process.env.STUB_VISIBLE || '').split(',').filter(Boolean)
   const kind = /one-time-code|otp|code i|inputmode=numeric/.test(s) ? 'otp'
@@ -115,11 +116,23 @@ class FakePage {
   // Tiga pemanggil: signedIn (arg objek), authNotice (arg selector), turnstileState (tanpa arg).
   async evaluate(fn, arg) {
     if (arg === undefined) {
+      // 'late': dua bacaan pertama belum ada token (sebelum dan sesudah submit),
+      // bacaan berikutnya token sudah terbentuk — memicu jalur kirim ulang.
+      if (process.env.STUB_TURNSTILE === 'late') {
+        stubState.calls = (stubState.calls || 0) + 1
+        return { token: stubState.calls > 2, widget: true }
+      }
       if (process.env.STUB_TURNSTILE === 'token') return { token: true, widget: true }
       if (process.env.STUB_TURNSTILE === 'none') return { token: false, widget: true }
       return null
     }
     if (arg && typeof arg === 'object') return process.env.STUB_LOGGED_IN === '1'
+    // Setelah bot mengirim ulang form (karena token akhirnya terbentuk), situs tidak
+    // lagi membalas pesan penolakan.
+    if (process.env.STUB_TURNSTILE === 'late') {
+      stubState.notices = (stubState.notices || 0) + 1
+      if (stubState.notices > 2) return ''
+    }
     return process.env.STUB_NOTICE || ''
   }
   async waitForLoadState() {}
@@ -711,6 +724,28 @@ await scenario('penolakan anti-bot menyebut proxy yang dipakai, bukan menyuruh m
   delete fresh.fp
 })
 
+await scenario('token Cloudflare muncul belakangan, form dikirim ulang sekali tanpa ganti proxy', async () => {
+  const fresh = session()
+  const link = makeCtx(fresh)
+  await bot.registry.action.get('fp_proxy')(link)
+  link.message = { text: 'http://1.1.1.1:8080', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  visible('email,password,submit')
+  await bot.registry.hears.get('Set Akun')(link)
+  link.message = { text: 'akun.uji@example.com|rahasia123', message_id: 1 }
+  await bot.registry.on.get('text')(link)
+  visible('email,password,submit')
+  process.env.STUB_NOTICE = 'We could not verify that you are human. Please try again.'
+  process.env.STUB_TURNSTILE = 'late'
+  await bot.registry.action.get('account_submit')(link)
+  delete process.env.STUB_NOTICE
+  delete process.env.STUB_TURNSTILE
+  assert.equal(fresh.login.reshot, true, 'form tidak dikirim ulang')
+  assert.equal(fresh.login.turnstile?.token, true, 'status token tidak diperbarui')
+  // Proxy tidak diputar untuk kasus ini: tokennya akhirnya ada, jadi bukan IP yang ditolak.
+  assert.equal(fresh.fp?.active || 0, 0)
+})
+
 for (const timer of timers) clearInterval(timer)
 for (const line of results) console.log('RESULT ' + JSON.stringify(line))
 process.exit(0)
@@ -728,7 +763,7 @@ function spawn(file, env = {}) {
   const out = spawnSync('node', ['--import', join(WORK, 'hooks.mjs'), join(WORK, file)], {
     cwd: WORK,
     // Penantian hasil form dipersingkat: yang diuji logikanya, bukan durasi tunggu.
-    env: { ...process.env, BOT_TOKEN: TOKEN, IDEA_RESULT_TIMEOUT_S: '0', IDEA_DATA_BACKUP_DIR: join(WORK, 'backup'), ...env },
+    env: { ...process.env, BOT_TOKEN: TOKEN, IDEA_RESULT_TIMEOUT_S: '0', IDEA_TURNSTILE_WAIT_S: '0', IDEA_DATA_BACKUP_DIR: join(WORK, 'backup'), ...env },
     encoding: 'utf8',
     timeout: 120000
   })
@@ -752,7 +787,7 @@ for (const name of [...results.keys()]) {
 
 test('seluruh skenario handler selesai tanpa error', () => {
   assert.equal(run.status, 0, run.out)
-  assert.equal(results.size, 44, 'jumlah skenario berubah:\n' + run.out)
+  assert.equal(results.size, 45, 'jumlah skenario berubah:\n' + run.out)
 })
 
 // Batas keamanan URL: hanya HTTPS resmi idea.ai yang diterima.

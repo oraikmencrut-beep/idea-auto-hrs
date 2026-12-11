@@ -594,6 +594,24 @@ async function warmUp(page) {
   await humanPause(150, 400)
 }
 
+// Cloudflare membutuhkan waktu untuk menilai pengunjung sebelum memberi token; form
+// yang dikirim sebelum token siap selalu dijawab "could not verify that you are human".
+// Karena itu bot menunggu token sampai batas ini sebelum menekan tombol submit.
+const TURNSTILE_WAIT_MS = (parseInt(process.env.IDEA_TURNSTILE_WAIT_S || '25', 10) || 0) * 1000
+
+async function waitForTurnstile(page, waitMs) {
+  const state = await turnstileState(page)
+  if (!state || state.token || waitMs <= 0 || process.env.IDEA_TURNSTILE_WAIT_S === '0') return state
+  const deadline = Date.now() + waitMs
+  let now = state
+  while (!now.token && Date.now() < deadline) {
+    await sleep(1000)
+    now = await turnstileState(page)
+    if (!now) return state
+  }
+  return now
+}
+
 // Ditolak Turnstile bukan berarti email atau sandi salah, jadi pesan galat menyebut
 // datanya: proxy mana yang dipakai dan apakah Cloudflare sempat memberi token.
 function antiBotHint(ctx) {
@@ -786,6 +804,19 @@ async function checkOutcome(ctx, page) {
     return 'otp'
   }
   const notice = await authNotice(page)
+  const login = ctx.session.login
+  if (notice && HUMAN_CHECK_RE.test(notice) && AUTH_ERROR_RE.test(notice)) {
+    const later = await turnstileState(page)
+    if (later?.token && !login.turnstile?.token && !login.reshot) {
+      // Token bisa saja terbentuk belakangan saat form sudah ditolak: kirim ulang
+      // sekali di sesi yang sama sebelum menyimpulkan proxy/IP ditolak.
+      login.reshot = true
+      login.turnstile = later
+      terminalProgress(3, 'Token Cloudflare muncul, form dikirim ulang')
+      await submit(page)
+      return 'tetap'
+    }
+  }
   if (notice && AUTH_ERROR_RE.test(notice)) {
     if (HUMAN_CHECK_RE.test(notice) && (ctx.session.login.retries || 0) < 3 && (await rotateProxy(ctx))) {
       ctx.session.login.step = 'open'
@@ -855,11 +886,12 @@ async function submitForm(ctx) {
     login.step = 'submit'
     await ctx.telegram.editMessageText(ctx.chat.id, login.messageId, undefined, loginText('submit'), formKeyboard()).catch(() => {})
     await agreeTerms(login.page, login.mode)
+    login.turnstile = await waitForTurnstile(login.page, TURNSTILE_WAIT_MS)
     await warmUp(login.page)
     await submit(login.page)
     await login.page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {})
     await sleep(1200)
-    login.turnstile = await turnstileState(login.page)
+    login.turnstile = (await turnstileState(login.page)) || login.turnstile
     login.step = 'check'
     const outcome = await waitForResult(ctx, login.page)
     if (outcome === 'retry' && login.retries < 3) {
