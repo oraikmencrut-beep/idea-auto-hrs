@@ -9,6 +9,14 @@ const basic = (user, password) => 'Basic ' + Buffer.from(user + ':' + password).
 const challenge = 'Basic realm="idea-hrs"'
 const failure = 'HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'
 
+// Keep only a category, never upstream error text, URLs or credentials.
+function connectionProblem(error) {
+  if (['TimeoutError', 'AbortError'].includes(error.name) || error.code === 'ETIMEDOUT') return 'Waktu koneksi habis.'
+  if (['ENOTFOUND', 'EAI_AGAIN'].includes(error.code)) return 'Nama host proxy tidak dapat ditemukan.'
+  if (/CERT|TLS|SSL/.test(error.code || '')) return 'Koneksi TLS ke proxy gagal.'
+  return 'Koneksi ke proxy gagal.'
+}
+
 // Chromium authenticates to loopback with a per-session secret. Only the
 // gateway knows the upstream credentials. CONNECT never terminates TLS.
 export async function startGateway({ proxy, timeoutMs }, credentials) {
@@ -18,6 +26,10 @@ export async function startGateway({ proxy, timeoutMs }, credentials) {
   const localAuth = basic('hrs', password)
   const auth = credentials ? { 'proxy-authorization': basic(credentials.username, credentials.password) } : {}
   const sockets = new Set()
+  let probeState
+  function record(path, reason) {
+    if (probeState?.path === path) probeState.reason = reason
+  }
   const server = http.createServer({ requestTimeout: timeoutMs, headersTimeout: timeoutMs })
   server.maxConnections = 48
   server.setTimeout(90000, socket => socket.destroy())
@@ -31,13 +43,16 @@ export async function startGateway({ proxy, timeoutMs }, credentials) {
 
   function forward(options, fail) {
     const out = transport.request(upstream, { agent: false, ...options })
-    const timer = setTimeout(() => out.destroy(new Error('timeout')), timeoutMs)
+    const timer = setTimeout(() => out.destroy(new DOMException('timeout', 'TimeoutError')), timeoutMs)
     const ready = () => clearTimeout(timer)
     out.once('socket', track)
     out.once('response', ready)
     out.once('connect', ready)
     out.once('close', ready)
-    out.once('error', fail)
+    out.once('error', error => {
+      record(options.path, connectionProblem(error))
+      fail()
+    })
     return out
   }
 
@@ -58,6 +73,7 @@ export async function startGateway({ proxy, timeoutMs }, credentials) {
     out.on('response', response => {
       response.on('error', () => res.destroy())
       if (response.statusCode === 407) {
+        record(url.href, 'HTTP 407. Periksa autentikasi proxy.')
         response.destroy()
         return res.writeHead(502).end()
       }
@@ -80,6 +96,10 @@ export async function startGateway({ proxy, timeoutMs }, credentials) {
     client.once('close', () => out.destroy())
     out.on('connect', (response, remote, extra) => {
       if (response.statusCode !== 200 || client.destroyed) {
+        if (response.statusCode !== 200) {
+          record(req.url, response.statusCode === 407 ? 'HTTP 407. Periksa autentikasi proxy.' :
+            'Proxy menolak koneksi CONNECT (HTTP ' + response.statusCode + ').')
+        }
         remote.destroy()
         return client.end(failure)
       }
@@ -122,13 +142,22 @@ export async function startGateway({ proxy, timeoutMs }, credentials) {
     browserProxy,
     async check(target) {
       const url = webUrl(target)
+      if (probeState) throw new UserError('Pemeriksaan proxy masih berjalan.')
+      probeState = { path: url.protocol === 'http:' ? url.href : url.hostname + ':' + (url.port || 443) }
       const start = performance.now()
-      const status = await probe(url).catch(() => 0)
-      if (status < 200 || status >= 400) {
-        throw new UserError('Pemeriksaan proxy gagal' + (status ? ' (HTTP ' + status + ')' : '') +
-          '. Periksa koneksi, autentikasi, timeout, dan URL pemeriksaan.')
+      try {
+        const status = await probe(url).catch(error => {
+          probeState.reason ??= connectionProblem(error)
+          return 0
+        })
+        if (status < 200 || status >= 400) {
+          const reason = probeState.reason || 'Endpoint pemeriksaan menjawab HTTP ' + status + '.'
+          throw new UserError('Pemeriksaan proxy gagal. ' + reason)
+        }
+        return Math.round(performance.now() - start)
+      } finally {
+        probeState = null
       }
-      return Math.round(performance.now() - start)
     },
     close() {
       return new Promise(resolve => {

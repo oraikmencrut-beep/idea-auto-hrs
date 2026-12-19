@@ -2,8 +2,16 @@ import { chromium } from 'playwright'
 import { UserError, webUrl } from '../config.js'
 import { OTP_RE, sel, trialVisible } from './idea.js'
 
-const restricted = 'Situs membatasi akses atau meminta verifikasi. Otomasi dihentikan. Ikuti petunjuk resmi situs.'
-const challenge = /verify (?:that )?you are human|are you human|\bcaptcha\b|access denied|too many requests|verifikasi bahwa anda manusia/i
+const denied = /access denied|could not verify (?:that )?you are human|verification failed|akses ditolak/i
+const limited = /too many requests|terlalu banyak permintaan/i
+const challenge = /verify (?:that )?you are human|are you human|\bcaptcha\b|verifikasi bahwa anda manusia/i
+
+export class SiteRestriction extends UserError {
+  constructor(kind, detail) {
+    super(detail + ' Otomasi dihentikan.')
+    this.kind = kind
+  }
+}
 
 export class BrowserSession {
   get active() { return !!this.page && !this.page.isClosed() }
@@ -15,6 +23,7 @@ export class BrowserSession {
   async start({ headless, timeoutMs }, proxy) {
     if (this.active) return
     await this.close()
+    this.headless = headless
     try {
       this.browser = await chromium.launch({
         headless, proxy, timeout: 30000, channel: process.env.IDEA_CLI_CHANNEL || 'chromium',
@@ -32,7 +41,13 @@ export class BrowserSession {
       page.on('response', response => {
         const req = response.request()
         if (req.isNavigationRequest() && req.frame() === page.mainFrame()) {
-          this.blocked = [403, 429, 451].includes(response.status())
+          const status = response.status()
+          this.blocked = null
+          if (status === 429) {
+            this.blocked = new SiteRestriction('rate-limit', 'HTTP 429. Batas permintaan tercapai. Ikuti waktu tunggu dari situs.')
+          } else if (status === 403 || status === 451) {
+            this.blocked = new SiteRestriction('denied', 'HTTP ' + status + '. Situs membatasi akses.')
+          }
         }
       })
     } catch {
@@ -44,7 +59,7 @@ export class BrowserSession {
   async close() {
     const browser = this.browser
     this.browser = this.page = null
-    this.blocked = false
+    this.blocked = null
     await browser?.close()
   }
 
@@ -59,10 +74,18 @@ export class BrowserSession {
   async guard(expectedOrigin) {
     if (!this.origin) throw new UserError('Buka halaman HTTP/HTTPS terlebih dahulu.')
     if (expectedOrigin && expectedOrigin !== this.origin) throw new UserError('Alamat situs berubah. Periksa tujuan terlebih dahulu.')
-    if (this.blocked || await this.page.getByText(challenge).first().isVisible()
-        || await this.page.locator('iframe[src*="challenges.cloudflare.com"]:visible, iframe[title*="captcha" i]:visible').count()) {
-      this.blocked = true
-      throw new UserError(restricted)
+    if (this.blocked) throw this.blocked
+    const visible = pattern => this.page.getByText(pattern).filter({ visible: true }).first().isVisible()
+    if (await visible(limited)) {
+      this.blocked = new SiteRestriction('rate-limit', 'Situs melaporkan terlalu banyak permintaan.')
+    } else if (await visible(denied)) {
+      this.blocked = new SiteRestriction('denied', 'Situs menolak akses atau verifikasi.')
+    }
+    if (this.blocked) throw this.blocked
+    // A visible widget alone does not tell us whether the server rejected the form.
+    if (await visible(challenge) ||
+        await this.page.locator('iframe[src*="challenges.cloudflare.com"]:visible, iframe[title*="captcha" i]:visible').count()) {
+      throw new SiteRestriction('verification', 'Tanda verifikasi manusia terlihat di halaman.')
     }
   }
 

@@ -19,11 +19,11 @@ export class IdeaRegistration {
   }
 
   async open() {
+    const page = this.browser.page
+    this.dialog = page.locator('[role=dialog]:visible').filter({ has: page.locator('input[type=password]') })
     await this.browser.navigate(home)
     this.origin = this.browser.origin
     await this.guard()
-    const page = this.browser.page
-    this.dialog = page.locator('[role=dialog]:visible').filter({ has: page.locator('input[type=password]') })
     if (!await this.dialog.isVisible()) {
       const opener = page.locator(sel.openAuth).first()
       await opener.waitFor()
@@ -36,6 +36,13 @@ export class IdeaRegistration {
     if (!await this.submit.isVisible()) await page.locator(sel.modeRegister).filter({ visible: true }).click()
     await this.submit.waitFor()
     await this.guard()
+  }
+
+  canInspectManually() {
+    // An initial challenge may appear before navigate() returns. Pin the
+    // original official origin before handing control to the user.
+    this.origin ??= this.browser.origin
+    return official.has(this.origin) && this.browser.origin === this.origin
   }
 
   async fill({ email, password }) {

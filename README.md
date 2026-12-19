@@ -44,6 +44,15 @@ Pilih **11** atau jalankan `npm run cli -- --register --headed` untuk membuka fo
 3. Saat kolom OTP muncul, program langsung meminta kode di terminal. Masukkan 4–8 digit, termasuk nol awal. Jika situs mengirim tautan verifikasi, ikuti petunjuk pada email.
 4. CLI menunggu respons hingga 45 detik per tahap. Jika hasil belum jelas, cek halaman dan email. Mengklik Register belum membuktikan akun berhasil dibuat. Tidak ada percobaan ulang otomatis atau pembacaan email.
 
+#### Jika pendaftaran berhenti
+
+CLI menampilkan tahap terakhir yang diketahui, misalnya **Sebelum klik Register**, **Sesudah klik Register**, atau **Tahap OTP**. Munculnya widget verifikasi saja belum membuktikan bahwa alamat IP diblokir.
+
+- **Verifikasi manusia**. Dalam mode `--headed`, selesaikan pemeriksaan resmi di Chrome. Lanjutkan sendiri hingga muncul OTP atau hasil pendaftaran. Tekan Enter di terminal untuk memeriksa tab yang sama, atau ketik `q` untuk berhenti. Program tidak mengirim ulang formulir. Jika tanda verifikasi masih terlihat, proses berhenti. Mode headless tidak dapat menerima interaksi visual.
+- **HTTP 403, 451 atau penolakan eksplisit**. Akses atau verifikasi ditolak. Ikuti petunjuk situs. CLI tidak berpindah proxy.
+- **HTTP 429**. Batas permintaan tercapai. Ikuti waktu tunggu dari situs dan periksa status akun terlebih dahulu.
+- **HTTP 407 saat cek proxy**. Periksa autentikasi proxy di menu 7. Pesan DNS, TLS, timeout, dan respons endpoint pemeriksaan dilaporkan terpisah.
+
 ### Contoh login pada halaman formulir biasa
 
 1. Buka halaman lewat menu 1. Gunakan menu 6 untuk memeriksa tampilan bila perlu.

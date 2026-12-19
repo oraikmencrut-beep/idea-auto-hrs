@@ -87,7 +87,7 @@ test('situs menolak akses atau meminta CAPTCHA, klik dihentikan tanpa retry', as
   t.after(() => browser.close())
   await browser.start(settings())
   for (const path of ['/blocked', '/challenge']) {
-    await assert.rejects(browser.navigate(url + path), /Otomasi dihentikan/)
+    await assert.rejects(browser.navigate(url + path), path === '/blocked' ? /HTTP 429/ : /verifikasi manusia/)
     await assert.rejects(browser.click('button'), /Otomasi dihentikan/)
   }
   assert.equal(attempts, 1)
@@ -152,8 +152,24 @@ test('timeout proxy menghentikan navigasi tanpa fallback langsung', async t => {
     '7', '2', '1000', '7', '3', upstream.url, 't', '1', target.url, '0'
   ], { IDEA_HEALTH_URL: target.url })
   assert.match(log, /Pemeriksaan proxy gagal/)
+  assert.match(log, /Waktu koneksi habis/)
   assert.doesNotMatch(log, /Menjalankan Chromium/)
   assert.equal(direct, 0)
+})
+
+test('diagnostik proxy membedakan 407 dan kesalahan endpoint tanpa mencetak rahasia', async t => {
+  const upstream = await listen(t, (req, res) => {
+    res.writeHead(req.url.includes('denied') ? 407 : 503).end('secret-body')
+  })
+  const gw = await startGateway(settings({ proxy: upstream.url }), { username: 'test', password: 'secret-password' })
+  t.after(() => gw.close())
+  for (const [path, expected] of [['denied', /407.*autentikasi/], ['unavailable', /Endpoint.*503/]]) {
+    await assert.rejects(gw.check('http://unit.test/' + path + '?secret-url'), error => {
+      assert.match(error.message, expected)
+      assert.doesNotMatch(error.message, /secret|unit\.test/)
+      return true
+    })
+  }
 })
 
 test('SIGTERM saat navigasi macet menutup Chromium dan terminal', { timeout: 30000 }, async t => {

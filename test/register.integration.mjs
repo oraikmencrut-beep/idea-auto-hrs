@@ -7,7 +7,7 @@ import { settings } from '../src/config.js'
 const modal = '<input type="email" name="email" required><input name="password" type="password" required>' +
   '<button type="submit">Register for free</button>'
 
-async function fixture(t, { next, consent = false, redirect = false }) {
+async function fixture(t, { next, consent = false, redirect = false, status = 200 }) {
   const browser = new BrowserSession()
   t.after(() => browser.close())
   await browser.start(settings({ timeoutMs: 3000 }))
@@ -25,7 +25,7 @@ async function fixture(t, { next, consent = false, redirect = false }) {
     if (req.method() === 'POST') posted.push([url.pathname, Object.fromEntries(new URLSearchParams(req.postData()))])
     const body = url.pathname === '/register' ? next : url.pathname === '/check'
       ? '<div role="status">Email verified</div>' : html
-    await route.fulfill({ contentType: 'text/html', body })
+    await route.fulfill({ contentType: 'text/html', status: url.pathname === '/register' ? status : 200, body })
   })
   const log = []
   const ui = {
@@ -89,4 +89,65 @@ test('penolakan tidak memicu kirim ulang atau OTP', async t => {
   await registerIdea(browser, ui)
   assert.equal(posted.length, 1)
   assert.match(log.join(' '), /ditolak/)
+})
+
+test('sesudah verifikasi manual, baca OTP di tab yang sama tanpa mengirim Register dua kali', async t => {
+  const { browser, posted, ui, log } = await fixture(t, { next: '<p>Verify you are human</p>' })
+  // Exercise the headed UI branch without requiring a display in CI.
+  browser.headless = false
+  const tab = browser.page
+  let prompts = 0
+  ui.ask = async label => {
+    assert.match(label, /memeriksa hasil/)
+    assert.equal(posted.length, 1)
+    prompts++
+    // Simulate the next view of the in-memory test site after user action.
+    await tab.setContent('<form method="POST" action="/check"><input name="otp"><button>Verify</button></form>')
+    return ''
+  }
+  await registerIdea(browser, ui)
+  assert.equal(prompts, 1)
+  assert.equal(browser.page, tab)
+  assert.deepEqual(posted.map(([path]) => path), ['/register', '/check'])
+  assert.match(log.join(' '), /Sesudah klik Register/)
+  assert.match(log.join(' '), /menampilkan konfirmasi/)
+})
+
+test('Enter tidak meloloskan pemeriksaan yang masih terlihat', async t => {
+  const { browser, posted, ui } = await fixture(t, { next: '<p>Verify you are human</p><input name="otp">' })
+  browser.headless = false
+  ui.ask = async () => ''
+  ui.secret = async label => { assert.equal(label, 'Email|password'); return 'test@example.test|abc' }
+  await assert.rejects(registerIdea(browser, ui), /verifikasi manusia/)
+  assert.equal(posted.length, 1)
+})
+
+test('verifikasi sebelum klik Register memberi status akurat dan boleh dibatalkan', async t => {
+  const { browser, posted, ui, log } = await fixture(t, {})
+  browser.headless = false
+  ui.secret = async () => {
+    await browser.page.setContent('<p>Verify you are human</p>')
+    return 'test@example.test|abc'
+  }
+  ui.ask = async () => 'q'
+  await registerIdea(browser, ui)
+  assert.equal(posted.length, 0)
+  assert.match(log.join(' '), /Sebelum klik Register/)
+})
+
+test('HTTP 403 tetap berhenti meski halaman menyebut verifikasi', async t => {
+  const { browser, posted, ui, log } = await fixture(t, { next: '<p>Verify you are human</p>', status: 403 })
+  browser.headless = false
+  ui.ask = async () => assert.fail('Tidak boleh melanjutkan saat akses ditolak')
+  await registerIdea(browser, ui)
+  assert.equal(posted.length, 1)
+  assert.match(log.join(' '), /HTTP 403/)
+})
+
+test('mode headless berhenti saat memerlukan verifikasi visual', async t => {
+  const { browser, posted, ui, log } = await fixture(t, { next: '<p>Verify you are human</p>' })
+  ui.ask = async () => assert.fail('Headless tidak memiliki jendela untuk verifikasi')
+  await registerIdea(browser, ui)
+  assert.equal(posted.length, 1)
+  assert.match(log.join(' '), /browser yang terlihat/)
 })
