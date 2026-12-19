@@ -1,4 +1,4 @@
-import { IdeaRegistration } from './browser/registration.js'
+import { IdeaAuth } from './browser/registration.js'
 import { SiteRestriction } from './browser/session.js'
 import { OTP_RE } from './browser/idea.js'
 import { UserError } from './config.js'
@@ -30,12 +30,14 @@ async function readOtp(ui) {
 }
 
 async function submitAccount(form, ui) {
-  await ui.progress('Membuka pendaftaran Idea.ai', () => form.open())
-  ui.print('Tujuan ' + form.origin + ' · Register for free')
-  ui.print('Masukkan satu akun milik Anda. Enter akan mengirim pendaftaran. Kosongkan untuk batal.')
+  const action = form.login ? 'login' : 'pendaftaran'
+  const button = form.login ? 'Log in' : 'Register for free'
+  await ui.progress('Membuka ' + action + ' Idea.ai', () => form.open())
+  ui.print('Tujuan ' + form.origin + ' · ' + button)
+  ui.print('Masukkan satu akun milik Anda. Enter akan mengirim ' + action + '. Kosongkan untuk batal.')
   const account = await readAccount(ui)
   if (!account) {
-    ui.log('Pendaftaran dibatalkan.')
+    ui.log(form.login ? 'Login dibatalkan.' : 'Pendaftaran dibatalkan.')
     return false
   }
   const needsConsent = await ui.progress('Mengisi formulir', () => form.fill(account))
@@ -48,8 +50,8 @@ async function submitAccount(form, ui) {
       return false
     }
   }
-  await ui.progress('Mengklik Register for free', () => form.register(consent))
-  ui.log('Register diklik. Menunggu respons Idea.ai.')
+  await ui.progress('Mengklik ' + button, () => form.send(consent))
+  ui.log((form.login ? 'Log in' : 'Register') + ' diklik. Menunggu respons Idea.ai.')
   return true
 }
 
@@ -61,22 +63,25 @@ async function manualCheck(form, ui, error, stage, afterOtp = false) {
     ui.print('Verifikasi memerlukan browser yang terlihat. Periksa status akun di situs resmi.')
     return
   }
-  ui.print('Selesaikan verifikasi di Chrome. Lanjutkan secara manual hingga tampil OTP atau hasil pendaftaran.')
+  ui.print('Selesaikan verifikasi di Chrome. Lanjutkan secara manual hingga tampil OTP atau hasilnya.')
   ui.print('Jangan kirim ulang formulir. CLI hanya akan memeriksa halaman yang sama.')
   if ((await ui.ask('Enter untuk memeriksa hasil, ketik q untuk berhenti')).trim()) return
   return ui.progress('Memeriksa halaman', () => form.outcome({ afterOtp }))
 }
 
-export async function registerIdea(browser, ui) {
-  const form = new IdeaRegistration(browser)
+export const registerIdea = (browser, ui) => authenticate(new IdeaAuth(browser, false), ui)
+export const loginIdea = (browser, ui) => authenticate(new IdeaAuth(browser, true), ui)
+
+async function authenticate(form, ui) {
   let clicked = false
   let result
   try {
     clicked = await submitAccount(form, ui)
     if (!clicked) return
-    result = await ui.progress('Memeriksa hasil pendaftaran', () => form.outcome())
+    result = await ui.progress(form.login ? 'Memeriksa hasil login' : 'Memeriksa hasil pendaftaran', () => form.outcome())
   } catch (error) {
-    result = await manualCheck(form, ui, error, clicked ? 'Sesudah klik Register.' : 'Sebelum klik Register.')
+    const button = form.login ? 'Log in' : 'Register'
+    result = await manualCheck(form, ui, error, (clicked ? 'Sesudah' : 'Sebelum') + ' klik ' + button + '.')
   }
   if (result === 'otp') {
     ui.print('Idea.ai meminta OTP. Cek email Anda. Enter tanpa kode untuk batal.')

@@ -16,7 +16,7 @@ export function webUrl(value) {
 
 export function settings(raw = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new UserError('Konfigurasi tidak valid.')
-  const { headless = true, timeoutMs = 15000, proxy = '', proxyAuth = false } = raw
+  const { headless = true, timeoutMs = 30000, proxy = '', proxyAuth = false } = raw
   if (typeof headless !== 'boolean' || typeof proxyAuth !== 'boolean' || typeof proxy !== 'string'
       || !Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 60000 || (!proxy && proxyAuth)) {
     throw new UserError('Periksa mode, proxy, dan timeout (1000–60000 ms).')

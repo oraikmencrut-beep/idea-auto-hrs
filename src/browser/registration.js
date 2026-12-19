@@ -8,13 +8,14 @@ const errorText = /already (?:registered|exists|in use)|incorrect|invalid|too sh
 const emailLink = /(?:click|follow|open).{0,30}(?:link|email)|(?:verification|confirmation|activation) link|link.{0,30}(?:sent|email)/i
 const success = /(?:email|account) (?:has been |is )?(?:verified|created|confirmed)|registration (?:successful|complete)|successfully (?:registered|verified)/i
 
-export class IdeaRegistration {
-  constructor(browser) {
+export class IdeaAuth {
+  constructor(browser, login) {
     this.browser = browser
+    this.login = login
   }
 
   async guard() {
-    if (!official.has(this.origin)) throw new UserError('Pendaftaran hanya diizinkan di situs resmi Idea.ai.')
+    if (!official.has(this.origin)) throw new UserError('Login dan daftar hanya diizinkan di situs resmi Idea.ai.')
     await this.browser.guard(this.origin)
   }
 
@@ -32,10 +33,19 @@ export class IdeaRegistration {
     }
     await this.dialog.waitFor()
     await this.guard()
-    this.submit = page.locator(sel.submitRegister).filter({ visible: true })
-    if (!await this.submit.isVisible()) await page.locator(sel.modeRegister).filter({ visible: true }).click()
+    this.submit = page.locator(this.login ? sel.submitLogin : sel.submitRegister).filter({ visible: true })
+    const toggle = page.locator(this.login ? sel.modeLogin : sel.modeRegister).filter({ visible: true })
+    await this.submit.or(toggle).first().waitFor()
+    if (!await this.submit.isVisible()) {
+      await this.guard()
+      await toggle.click()
+    }
     await this.submit.waitFor()
     await this.guard()
+    if (!await this.dialog.locator('input[type=email]').isVisible() ||
+        !await this.dialog.locator('input[type=password]').isVisible()) {
+      throw new UserError('Periksa kolom email dan sandi di browser.')
+    }
   }
 
   canInspectManually() {
@@ -51,6 +61,7 @@ export class IdeaRegistration {
     await this.guard()
     await this.dialog.locator('input[type=password]').fill(password)
     await this.guard()
+    if (this.login) return false
     this.policy = this.dialog.locator('label').filter({ hasText: /Privacy Policy/i })
     return await this.needsConsent()
   }
@@ -60,14 +71,15 @@ export class IdeaRegistration {
     return await this.policy.isVisible() && await box.count() === 1 && !await box.isChecked()
   }
 
-  async register(consent) {
+  async send(consent) {
     await this.guard()
-    if (await this.needsConsent()) {
+    if (!this.login && await this.needsConsent()) {
       if (!consent) throw new UserError('Pendaftaran dibatalkan sebelum persetujuan.')
       await this.policy.click()
       await this.browser.page.locator('[role=dialog] input[type=checkbox]:checked').waitFor({ state: 'attached' })
     }
     await this.guard()
+    if (!await this.submit.isVisible()) throw new UserError('Form berubah. Tidak ada pengiriman.')
     await this.submit.click()
   }
 
@@ -110,7 +122,8 @@ export class IdeaRegistration {
       if (errorText.test(text) || await this.dialog.locator('input:invalid:visible').count()) return 'rejected'
       if (!afterOtp && await this.otpFields().count()) return 'otp'
       if (emailLink.test(text)) return 'link'
-      if (success.test(text)) return 'success'
+      if (!this.login && success.test(text)) return 'success'
+      if (this.login && /(?:login|sign.in) successful|successfully (?:logged|signed) in/i.test(text)) return 'signed-in'
       if (await page.getByRole('button', { name: /^(log out|sign out)$/i }).isVisible()) return 'signed-in'
       if (Date.now() >= deadline) return 'unknown'
       await delay(400)

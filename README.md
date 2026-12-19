@@ -32,15 +32,18 @@ Pilih nomor lalu tekan Enter. Gunakan hanya pada situs dan akun yang boleh Anda 
 | 8 | Uji proxy dan tampilkan latensi tanpa membuka tab baru. |
 | 9 | Tutup browser dan gateway, hapus sesi aktif dari memori. |
 | 10 | Periksa teks penawaran trial pada halaman aktif. Fitur ini tidak mengonfirmasi kelayakan akun atau biaya. |
-| 11 | Buka pendaftaran resmi Idea.ai, masukkan satu akun dalam format `email|password` dan tunggu petunjuk verifikasi. |
+| 11 | Buka pendaftaran resmi Idea.ai, masukkan satu akun dalam format `email\|password` dan tunggu petunjuk verifikasi. |
+| 12 | Buka login resmi Idea.ai, masukkan satu akun dalam format `email\|password` dan tunggu petunjuk verifikasi. |
 | 0 | Keluar. Ctrl+C, EOF, SIGTERM, dan SIGHUP juga menutup sesi. |
 
-### Daftar di Idea.ai
+### Login atau daftar di Idea.ai
 
-Pilih **11** atau jalankan `npm run cli -- --register --headed` untuk membuka formulir pendaftaran langsung. Di VPS tanpa desktop, gunakan `npm run cli -- --register --headless`. Ini adalah pendaftaran akun nyata.
+Menu **12** membuka login akun yang sudah ada. Menu **11** membuat akun nyata. Keduanya membuka situs resmi secara langsung. Di terminal gunakan `npm run cli -- --login --headed` atau `npm run cli -- --register --headed`. Di VPS tanpa desktop ganti `--headed` dengan `--headless`.
+
+Di Windows dengan Google Chrome dan Node.js terpasang, setelah `npm install` klik dua kali `idea.cmd` untuk membuka dashboard dengan browser terlihat. Dari PowerShell jalankan `.\idea.cmd --login`, `.\idea.cmd --register`, atau `.\idea.cmd --headless`. Perintah `.\idea.cmd test` menjalankan tes integrasi lokal.
 
 1. Tunggu prompt **Email|password**. Ketik email sendiri, satu karakter `|`, lalu kata sandi. Seluruh baris disembunyikan. Pemisah pertama mengakhiri email sehingga sandi boleh mengandung `|`. Jangan sertakan sandi atau kode di argumen perintah.
-2. Tekan Enter untuk mengizinkan program mengisi dan menekan **Register for free** sekali. Baris kosong membatalkan pendaftaran. Bila ada persetujuan Privacy Policy, baca di situs sebelum memilih `y`.
+2. Tekan Enter untuk mengizinkan program mengisi dan menekan **Log in** atau **Register for free** sekali. Baris kosong membatalkan tindakan. Bila ada persetujuan Privacy Policy, baca di situs sebelum memilih `y`.
 3. Saat kolom OTP muncul, program langsung meminta kode di terminal. Masukkan 4–8 digit, termasuk nol awal. Jika situs mengirim tautan verifikasi, ikuti petunjuk pada email.
 4. CLI menunggu respons hingga 45 detik per tahap. Jika hasil belum jelas, cek halaman dan email. Mengklik Register belum membuktikan akun berhasil dibuat. Tidak ada percobaan ulang otomatis atau pembacaan email.
 
@@ -69,7 +72,7 @@ Pada Linux, CLI membuat `~/.config/idea-hrs/` dengan izin `0700`. File konfigura
 ```json
 {
   "headless": true,
-  "timeoutMs": 15000,
+  "timeoutMs": 30000,
   "proxy": "",
   "proxyAuth": false
 }
