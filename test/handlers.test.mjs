@@ -1,8 +1,8 @@
 // Handler dan alur kritis bot.js diuji dengan stub telegraf/playwright.
 // Stub ditulis ke folder sementara saat test berjalan lalu dihapus, jadi tidak ada file tambahan di repo.
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, writeFileSync, copyFileSync, rmSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import { mkdtempSync, writeFileSync, copyFileSync, cpSync, rmSync } from 'node:fs'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
@@ -12,6 +12,7 @@ const REPO = dirname(dirname(fileURLToPath(import.meta.url)))
 const WORK = mkdtempSync(join(tmpdir(), 'hrs-handlers-'))
 const TOKEN = '999888:dummy-token-uji'
 
+cpSync(join(REPO, 'src'), join(WORK, 'src'), { recursive: true })
 copyFileSync(join(REPO, 'bot.js'), join(WORK, 'bot.js'))
 writeFileSync(join(WORK, 'package.json'), JSON.stringify({ name: 'hrs-handlers-run', private: true, type: 'module' }))
 writeFileSync(join(WORK, 'hooks.mjs'), `
@@ -83,7 +84,7 @@ function locator(selector, page) {
     first: () => self,
     isVisible: async () => visible(selector) && !(page.submitted && /one-time-code|otp|code i|inputmode=numeric/.test(selector)),
     click: async () => {
-      if (/type=submit/.test(selector)) page.submitted = true
+      if (/type=submit/.test(selector)) { page.submitted = true; page.submits = (page.submits || 0) + 1 }
       if (/label|checkbox/.test(selector)) page.agreeChecked = true
       return true
     },
@@ -551,7 +552,7 @@ await scenario('penolakan anti-bot dijelaskan berbeda dari salah sandi', async (
   delete process.env.STUB_TURNSTILE
   assert.equal(fresh.account, 'manual')
   assert.ok(link.replies.some(r => r.includes('pemeriksaan anti-bot')), link.replies.join(' / '))
-  assert.ok(link.replies.some(r => r.includes('Proxy: tidak ada') && r.includes('IP datacenter')), link.replies.join(' / '))
+  assert.ok(link.replies.some(r => r.includes('Proxy: tidak ada') && r.includes('Proses dihentikan')), link.replies.join(' / '))
   assert.ok(link.replies.some(r => r.includes('Cloudflare TIDAK memberi token')), link.replies.join(' / '))
 })
 
@@ -608,7 +609,7 @@ await scenario('fingerprint: proxy valid disimpan, baris rusak diabaikan', async
   assert.equal(saved.proxies[1].server, 'socks5://5.6.7.8:1080')
 })
 
-await scenario('rotasi proxy otomatis saat situs menandai browser sebagai bot', async () => {
+await scenario('penolakan situs menghentikan login tanpa rotasi proxy', async () => {
   const fp = session()
   const link = makeCtx(fp)
   await bot.registry.action.get('fp_proxy')(link)
@@ -622,9 +623,9 @@ await scenario('rotasi proxy otomatis saat situs menandai browser sebagai bot', 
   process.env.STUB_NOTICE = 'We could not verify that you are human. Please try again.'
   await bot.registry.action.get('account_submit')(link)
   delete process.env.STUB_NOTICE
-  assert.equal((await loadFp(link)).active, 1)
-  assert.ok(fp.login.retries >= 1)
-  assert.ok(link.replies.some(r => r.includes('Browser terdeteksi situs. Proxy diganti ke #2/2')), link.replies.join(' / '))
+  assert.equal((await loadFp(link)).active, 0)
+  assert.equal(fp.login.step, 'error')
+  assert.ok(link.replies.some(r => r.includes('Proxy tidak diganti')))
 })
 
 await scenario('situs minta verifikasi email: akun dibuat, bukan dianggap gagal', async () => {
@@ -852,7 +853,7 @@ await scenario('penolakan anti-bot menyebut proxy yang dipakai, bukan menyuruh m
   const caption = link.replies.find(r => r.includes('pemeriksaan anti-bot')) || ''
   assert.ok(caption.includes('Proxy: 1.1.1.1:8080 (#1/1)'), link.replies.join(' / '))
   assert.ok(caption.includes('Cloudflare sudah memberi token'), caption)
-  assert.ok(caption.includes('Tambah minimal satu proxy lagi'), caption)
+  assert.ok(caption.includes('Proxy tidak diganti'), caption)
   assert.ok(!caption.includes('IP datacenter'), caption)
   // Fingerprint tersimpan per chat id dan semua skenario memakai chat 12345, jadi file
   // yang dibuat di sini dibersihkan lagi supaya skenario sesudahnya mulai tanpa proxy.
@@ -862,7 +863,7 @@ await scenario('penolakan anti-bot menyebut proxy yang dipakai, bukan menyuruh m
   delete fresh.fp
 })
 
-await scenario('token Cloudflare muncul belakangan, form dikirim ulang sekali tanpa ganti proxy', async () => {
+await scenario('tidak mengirim ulang form setelah penolakan meski token terlambat', async () => {
   const fresh = session()
   const link = makeCtx(fresh)
   await bot.registry.action.get('fp_proxy')(link)
@@ -878,13 +879,12 @@ await scenario('token Cloudflare muncul belakangan, form dikirim ulang sekali ta
   await bot.registry.action.get('account_submit')(link)
   delete process.env.STUB_NOTICE
   delete process.env.STUB_TURNSTILE
-  assert.equal(fresh.login.reshot, true, 'form tidak dikirim ulang')
-  assert.equal(fresh.login.turnstile?.token, true, 'status token tidak diperbarui')
-  // Proxy tidak diputar untuk kasus ini: tokennya akhirnya ada, jadi bukan IP yang ditolak.
+  assert.equal(fresh.login.step, 'error')
+  assert.equal(fresh.login.page.submits, 1)
   assert.equal(fresh.fp?.active || 0, 0)
 })
 
-await scenario('proxy menolak koneksi (ERR_TUNNEL): bot lanjut tanpa proxy dan memberi tahu', async () => {
+await scenario('proxy menolak koneksi (ERR_TUNNEL): bot berhenti dan memberi tahu', async () => {
   const fresh = session()
   const link = makeCtx(fresh)
   visible('email,password') 
@@ -896,9 +896,9 @@ await scenario('proxy menolak koneksi (ERR_TUNNEL): bot lanjut tanpa proxy dan m
   link.message = { text: 'akun.uji@example.com|rahasia123', message_id: 1 }
   await bot.registry.on.get('text')(link)
   delete process.env.STUB_TUNNEL_FAIL
-  assert.ok(link.replies.some(r => r.includes('menolak koneksi') && r.includes('TANPA proxy')), link.replies.join(' / '))
-  assert.equal(fresh.login.directFallback, true, 'fallback tanpa proxy tidak dipakai')
-  assert.equal(fresh.login.step !== 'error', true, link.replies.join(' / '))
+  assert.ok(link.replies.some(r => r.includes('menolak koneksi')), link.replies.join(' / '))
+  assert.equal(fresh.login, null)
+  assert.equal(fresh.fp.proxies.length, 1)
 })
 
 // Skenario queue/monitoring diuji langsung pada modul bot (butir 15): antrean menolak
@@ -953,12 +953,12 @@ process.exit(0)
 after(() => rmSync(WORK, { recursive: true, force: true }))
 
 function spawn(file, env = {}) {
-  const out = spawnSync('node', ['--import', join(WORK, 'hooks.mjs'), join(WORK, file)], {
+  const out = spawnSync('node', ['--import', pathToFileURL(join(WORK, 'hooks.mjs')).href, join(WORK, file)], {
     cwd: WORK,
     // Penantian hasil form dipersingkat: yang diuji logikanya, bukan durasi tunggu.
     // Batas job 12 detik: cukup di atas jeda pengetikan human-like, tapi tetap jauh
     // di bawah 15 menit sehingga skenario "job menggantung" cepat selesai.
-    env: { ...process.env, BOT_TOKEN: TOKEN, IDEA_RESULT_TIMEOUT_S: '0', IDEA_TURNSTILE_WAIT_S: '0', IDEA_DATA_BACKUP_DIR: join(WORK, 'backup'), IDEA_JOB_TIMEOUT_MIN: '0.2', ...env },
+    env: { ...process.env, BOT_TOKEN: TOKEN, IDEA_RESULT_TIMEOUT_S: '0', IDEA_DATA_BACKUP_DIR: join(WORK, 'backup'), IDEA_JOB_TIMEOUT_MIN: '0.2', ...env },
     encoding: 'utf8',
     timeout: 180000
   })
