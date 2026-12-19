@@ -1,6 +1,7 @@
 import { parseArgs } from 'node:util'
 import { LocalStore, UserError, settings, webUrl } from './src/config.js'
 import { Runtime } from './src/runtime.js'
+import { registerIdea } from './src/register.js'
 import { terminal } from './src/terminal.js'
 
 function dashboard(ui, runtime) {
@@ -14,7 +15,7 @@ function dashboard(ui, runtime) {
   ui.print('  1  Buka URL          2  Klik elemen       3  Isi kolom')
   ui.print('  4  Login             5  OTP manual        6  Screenshot')
   ui.print('  7  Pengaturan        8  Cek proxy         9  Tutup sesi')
-  ui.print(' 10  Cek trial         0  Keluar\n')
+  ui.print(' 10  Cek trial        11  Daftar Idea.ai    0  Keluar\n')
 }
 
 async function configure(ui, runtime, store, saved) {
@@ -53,6 +54,7 @@ async function configure(ui, runtime, store, saved) {
 }
 
 async function execute(choice, ui, runtime, store, saved) {
+  if (choice === '11') return registerIdea(await runtime.ready(), ui)
   if (choice === '7') return configure(ui, runtime, store, saved)
   if (choice === '8') return runtime.checkProxy()
   if (choice === '9') {
@@ -122,7 +124,7 @@ async function execute(choice, ui, runtime, store, saved) {
 function report(error) {
   if (error instanceof UserError) return error.message
   if (error.name === 'TimeoutError') return 'Waktu habis. Periksa selector, halaman, atau koneksi.'
-  if (error.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION') return 'Opsi CLI yang tersedia --headed atau --headless.'
+  if (error.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION') return 'Opsi CLI yang tersedia --headed, --headless, dan --register.'
   if (['EACCES', 'ENOSPC', 'EPERM'].includes(error.code)) return 'Periksa izin direktori dan ruang penyimpanan.'
   return 'Aksi gagal. Periksa koneksi, status browser, dan keunikan selector.'
 }
@@ -137,7 +139,9 @@ const store = new LocalStore()
 let runtime
 let closing
 try {
-  const { values } = parseArgs({ options: { headed: { type: 'boolean' }, headless: { type: 'boolean' } } })
+  const { values } = parseArgs({ options: {
+    headed: { type: 'boolean' }, headless: { type: 'boolean' }, register: { type: 'boolean' }
+  } })
   if (values.headed && values.headless) throw new UserError('Pilih satu mode browser.')
   const saved = await store.load()
   const config = { ...saved }
@@ -147,14 +151,18 @@ try {
     closing = runtime.close().catch(() => { process.exitCode = 1 })
   }, { once: true })
   ui.print('Gunakan hanya pada situs yang mengizinkan. Hentikan jika ada CAPTCHA atau pembatasan akses.')
+  let choice = values.register ? '11' : ''
   while (!signal.aborted) {
-    dashboard(ui, runtime)
-    runtime.resumeIdle()
-    const choice = (await ui.ask('Pilih menu')).trim()
-    runtime.pauseIdle()
+    if (!choice) {
+      dashboard(ui, runtime)
+      runtime.resumeIdle()
+      choice = (await ui.ask('Pilih menu')).trim()
+      runtime.pauseIdle()
+    }
     if (choice === '0') break
     try { await execute(choice, ui, runtime, store, saved) }
     catch (error) { if (!signal.aborted) ui.log(report(error), true) }
+    choice = ''
   }
 } catch (error) {
   if (!signal.aborted) { ui.log(report(error), true); process.exitCode = 1 }

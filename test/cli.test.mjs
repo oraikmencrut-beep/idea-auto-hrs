@@ -8,6 +8,16 @@ import { LocalStore, settings, webUrl } from '../src/config.js'
 import { terminal } from '../src/terminal.js'
 import { BrowserSession } from '../src/browser/session.js'
 import { Runtime } from '../src/runtime.js'
+import { parseAccount } from '../src/register.js'
+
+test('email|password memisahkan di tanda pertama dan menolak baris ganda', () => {
+  assert.deepEqual(parseAccount(' user@example.test | awal|akhir '), {
+    email: 'user@example.test', password: ' awal|akhir '
+  })
+  for (const value of ['invalid', 'user@example.test', 'user@example.test|', '|secret', 'u@a.test|pw\nb@a.test|pw']) {
+    assert.throws(() => parseAccount(value), /format/)
+  }
+})
 
 test('URL dan proxy menolak skema lokal, kredensial URL, dan pengaturan tidak valid', () => {
   for (const bad of ['file:///tmp/a', 'data:text/html,hello', 'javascript:alert(1)', 'https://u:p@host', 'abc']) {

@@ -32,9 +32,19 @@ Pilih nomor lalu tekan Enter. Gunakan hanya pada situs dan akun yang boleh Anda 
 | 8 | Uji proxy dan tampilkan latensi tanpa membuka tab baru. |
 | 9 | Tutup browser dan gateway, hapus sesi aktif dari memori. |
 | 10 | Periksa teks penawaran trial pada halaman aktif. Fitur ini tidak mengonfirmasi kelayakan akun atau biaya. |
+| 11 | Buka pendaftaran resmi Idea.ai, masukkan satu akun dalam format `email|password` dan tunggu petunjuk verifikasi. |
 | 0 | Keluar. Ctrl+C, EOF, SIGTERM, dan SIGHUP juga menutup sesi. |
 
-Contoh login pada halaman formulir biasa
+### Daftar di Idea.ai
+
+Pilih **11** atau jalankan `npm run cli -- --register --headed` untuk membuka formulir pendaftaran langsung. Di VPS tanpa desktop, gunakan `npm run cli -- --register --headless`. Ini adalah pendaftaran akun nyata.
+
+1. Tunggu prompt **Email|password**. Ketik email sendiri, satu karakter `|`, lalu kata sandi. Seluruh baris disembunyikan. Pemisah pertama mengakhiri email sehingga sandi boleh mengandung `|`. Jangan sertakan sandi atau kode di argumen perintah.
+2. Tekan Enter untuk mengizinkan program mengisi dan menekan **Register for free** sekali. Baris kosong membatalkan pendaftaran. Bila ada persetujuan Privacy Policy, baca di situs sebelum memilih `y`.
+3. Saat kolom OTP muncul, program langsung meminta kode di terminal. Masukkan 4–8 digit, termasuk nol awal. Jika situs mengirim tautan verifikasi, ikuti petunjuk pada email.
+4. CLI menunggu respons hingga 45 detik per tahap. Jika hasil belum jelas, cek halaman dan email. Mengklik Register belum membuktikan akun berhasil dibuat. Tidak ada percobaan ulang otomatis atau pembacaan email.
+
+### Contoh login pada halaman formulir biasa
 
 1. Buka halaman lewat menu 1. Gunakan menu 6 untuk memeriksa tampilan bila perlu.
 2. Pilih 4. Tekan Enter tiga kali untuk selector bawaan email, sandi dan tombol submit. Jika formulir berbeda, masukkan selector unik seperti `#username`, `#pass`, `#login`. Pada domain resmi Idea.ai, selector bawaan juga membuka modal dan memilih mode masuk.

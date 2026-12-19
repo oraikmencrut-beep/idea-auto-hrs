@@ -4,7 +4,7 @@ import { Writable } from 'node:stream'
 export function terminal(input, output, stop, signal) {
   const tty = !!input.isTTY
   const color = output.isTTY && process.env.NO_COLOR === undefined
-  let hidden = false
+  let hidden = tty
   const relay = new Writable({
     write(chunk, encoding, done) {
       if (!hidden) output.write(chunk)
@@ -36,7 +36,7 @@ export function terminal(input, output, stop, signal) {
     try {
       return await rl.question(secret ? '' : prompt, { signal })
     } finally {
-      hidden = false
+      hidden = tty
       if (secret) print('')
     }
   }
