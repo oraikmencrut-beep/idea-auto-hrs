@@ -1,35 +1,83 @@
-# HRS Idea Auto
+# Idea HRS untuk terminal VPS
 
-Bot Telegram untuk memeriksa halaman penawaran trial Idea.ai dan menautkan akun Idea.ai lewat browser di VPS.
+Jalankan Chromium dari terminal dengan Node.js dan Playwright. CLI tidak memuat bot, tidak membaca `.env` Telegram, dan tidak memerlukan `BOT_TOKEN` atau `TELEGRAM_CHAT_ID`. Mode Telegram lama tersedia terpisah melalui [panduan bot](docs/telegram.md).
 
-- `/trial` atau tombol Cek ulang: membuka Chromium baru dan mengirim tangkapan layar halaman publik Idea.ai.
-- **Set Akun**: kirim `email|password`, bot membuka beranda `IDEA_LOGIN_URL`, menekan tombol "Log in" di header, lalu mengisi modal auth. Pilih mode **Masuk** (akun yang sudah ada) atau **Daftar** (akun baru, termasuk mencentang persetujuan Privacy Policy) lewat tombol di bawah pesan, lalu tekan **Kirim form**. Hasil dibaca dari halaman: modal tertutup berarti berhasil, teks penolakan situs (mis. "The password you entered … is incorrect") diteruskan apa adanya ke Telegram, dan permintaan verifikasi email dilaporkan sebagai akun dibuat (bukan gagal). Bot menunggu sampai `IDEA_RESULT_TIMEOUT_S` detik (bawaan 45) sampai ada tanda pasti, karena situs kadang butuh puluhan detik dan tidak mengubah URL. Bila situs meminta OTP, bot menunggu kode 4–8 digit dengan batas `IDEA_OTP_MAX` percobaan dan `IDEA_OTP_TIMEOUT_MIN` menit.
-- **Pengisian mirip manusia**: kolom email, sandi, dan OTP diklik dan diketik per karakter dengan jeda acak, kursor digerakkan dulu ke elemen, dan ada jeda sebelum menekan tombol. Chromium juga dijalankan tanpa tanda `navigator.webdriver`.
-- **Coba isi ulang** selalu memulai dari nol: job chat itu di antrean maupun yang sedang berjalan dibatalkan lebih dulu, folder sesi browser chat itu dihapus, Chromium dijalankan ulang, lalu modal login/daftar dibuka dan diisi kembali. Hal yang sama dilakukan bot otomatis saat pindah proxy.
-- **Antrean & hemat resource (VPS 3 GB)**: maksimal `IDEA_MAX_BROWSER_JOBS` (bawaan 1) pekerjaan Chromium berjalan bersamaan; pekerjaan lain masuk antrean maksimal `IDEA_MAX_JOB_QUEUE` (bawaan 4) dan ditolak dengan pesan ramah saat penuh. Job yang menggantung lebih dari `IDEA_JOB_TIMEOUT_MIN` menit (bawaan 15; boleh pecahan, mis. `0.05` = 3 detik untuk pengujian) dihentikan. Chromium dijalankan dengan bendera hemat (`--disable-extensions`, `--mute-audio`, dan lainnya; matikan lewat `IDEA_DISABLE_CHEAP_FLAGS` bila diperlukan). `--disable-gpu` dan `--disable-software-rasterizer` tidak dipakai karena mematikan WebGL (SwiftShader), dan Chrome mobile/desktop sungguhan selalu punya WebGL.
-- **Dashboard satu pesan**: progres Set Akun dikirim sebagai satu pesan yang diedit — bukan pesan foto baru — termasuk tangkapan layar (edit media). Update dibatasi `IDEA_EDIT_THROTTLE_MS` (bawaan 1500), `MESSAGE_NOT_MODIFIED` diabaikan, dan 429 Telegram ditunggu sesuai `retry_after`.
-- **Monitoring ringan**: setiap `IDEA_MONITOR_S` detik (bawaan 60) bot mencatat `RSS/heap/Chromium/job` ke terminal bila ada yang aktif.
-- **Set VCC** dan **Mulai Proses**: penanda lokal dan pemeriksaan halaman publik; checkout dan pengisian kartu belum diotomatiskan.
-- **🧬 Fingerprint**: atur zona waktu browser (`Asia/Jakarta`, `Europe/Berlin`, …) dan daftar proxy (maksimal 20). Proxy aktif dipakai saat Set Akun. Sebelum browser login dibuka, bot mengecek proxy lewat `https://www.idea.ai/cdn-cgi/trace` dan melaporkan negara keluar serta IP-nya dalam satu pesan yang diedit (contoh: "Proxy 1.2.3.4:8080 (#1/1) login ke idea.ai dengan negara DE (IP …)"); kegagalan cek tidak menghentikan login. Bila negara proxy punya pemetaan zona waktu (39 negara, `COUNTRY_TZ` di bot.js), zona waktu browser otomatis disesuaikan dengan negara proxy dan perubahannya dilaporkan; browser sendiri menampilkan sidik jari yang konsisten (plugins Chrome asli, WebGL tanpa pengaku GPU palsu, viewport 1440x900 di semua sesi). Submenu ini juga punya tombol **🔍 Diagnostik** yang membuka browser sementara dengan peluncur dan sidik jari yang sama seperti sesi login (proxy, zona waktu, skrip stealth, Client Hints), lalu melaporkan dalam satu pesan yang diedit: build yang terpakai (channel `chromium` atau headless shell), negara/IP keluar proxy, UA, `navigator.webdriver`, Client Hints, jumlah plugins, layar vs viewport, renderer WebGL, dan `AudioContext` — beserta daftar hal yang perlu diperhatikan. Profil dibaca di halaman idea.ai yang sudah terbuka, karena `navigator.userAgentData` tidak ada di `about:blank`. Diagnostik hanya membaca; tidak mengubah sesi, proxy, atau sidik jari. Bila situs menandai browser sebagai bot, bot otomatis pindah ke proxy berikutnya dan mengulang login dengan sesi browser baru, maksimal 3 kali. Pengaturan disimpan per chat di `data/fingerprint-<chatId>.json`, ditulis atomik (file sementara lalu rename) dan disalin ke `~/.hrs-idea/` supaya tidak hilang saat panel restart atau redeploy; bila file utama hilang, salinan itu dipulihkan otomatis. Ubah lokasi lewat `IDEA_DATA_DIR` dan `IDEA_DATA_BACKUP_DIR`.
+## Instalasi
 
-Semua selector auth dapat diganti lewat `.env` bila situs berubah.
-
-Browser dijalankan dengan `channel: chromium` (headless baru) dan user agent Chrome biasa, karena headless shell bawaan menuliskan "HeadlessChrome" dan langsung dicurigai. Bila build chromium belum ada di server, bot otomatis mundur ke headless shell. Ubah lewat `IDEA_BROWSER_CHANNEL=none`, `IDEA_BROWSER_UA`, dan `IDEA_BROWSER_TZ`.
-
-Mode **Daftar** masih bisa ditolak proteksi anti-bot Idea.ai ("We could not verify that you are human"); bot akan menyebutnya sebagai penolakan anti-bot, bukan salah sandi. Mode **Masuk** tidak terkena pemeriksaan itu.
-
-Browser Playwright perlu dipasang di server: `npx playwright install chromium` (jangan `--only-shell`, karena `channel: chromium` butuh build penuh). Di container Pterodactyl, arahkan `TMPDIR` ke folder yang lega karena `/tmp` biasanya kecil.
-
-## Jalankan di VPS
-
-Gunakan Node.js 22.9 atau lebih baru. Dari direktori repo jalankan:
+Gunakan Node.js 22.9+ dengan npm. Untuk menjalankan semua tes gunakan Node.js 22.15+ atau 24 karena stub bot memakai `registerHooks`. Jalankan sebagai pengguna VPS biasa dengan direktori home privat. Dari direktori proyek jalankan
 
 ```sh
 npm install
-npx playwright install --with-deps chromium
-cp -n .env.example .env
-nano .env
-npm start
+npx playwright install chromium
+npm run cli
 ```
 
-Isi `BOT_TOKEN` menggunakan token BotFather di VPS. Isi `IDEA_TRIAL_URL` dengan halaman penawaran publik resmi yang ingin diperiksa. Buka chat pribadi bot lalu kirim `/trial`.
+Untuk instalasi khusus CLI, gunakan `npm install --omit=optional` agar Telegraf tidak ikut diinstal. Jika pustaka sistem Chromium belum tersedia di Linux, gunakan `npx playwright install --with-deps chromium` pada sistem yang didukung. Pasang browser sebagai pengguna yang menjalankan CLI.
+
+Headless adalah mode bawaan. `npm run cli -- --headed` memerlukan desktop atau display grafis pada mesin tempat proses berjalan. `npm run cli -- --headless` memaksa headless. Opsi ini hanya berlaku saat proses dimulai. Jika mesin sudah memiliki Google Chrome, `IDEA_CLI_CHANNEL=chrome npm run cli` memilih Chrome lokal melalui Playwright. Tanpa variabel itu CLI memakai channel `chromium`.
+
+## Menggunakan dashboard
+
+Pilih nomor lalu tekan Enter. Gunakan hanya pada situs dan akun yang boleh Anda akses. Jika melihat CAPTCHA, penolakan akses, atau pembatasan layanan, hentikan otomasi dan ikuti petunjuk resmi situs.
+
+| Menu | Tindakan |
+| --- | --- |
+| 1 | Buka URL HTTP/HTTPS, atau tekan Enter untuk `https://www.idea.ai/`. Dashboard hanya menampilkan origin. Jangan letakkan rahasia di URL. |
+| 2 | Klik satu elemen dengan selector Playwright, misalnya `#lanjut` atau `text=Masuk`. |
+| 3 | Isi kolom seperti `input[name="nama"]`. Nilainya tidak ditampilkan. Ulangi untuk kolom lain. |
+| 4 | Login di halaman aktif. Periksa alamat tujuan, pilih selector pengguna, sandi, dan tombol, lalu masukkan kredensial secara tersembunyi. |
+| 5 | Masukkan OTP manual 4–8 digit, termasuk nol di depan. Isi selector tombol untuk mengirim, kosongkan untuk hanya mengisi. |
+| 6 | Simpan PNG viewport ke direktori privat. Periksa lokasi yang tercetak di terminal. |
+| 7 | Simpan mode, timeout, atau satu proxy tepercaya. Menyimpan pengaturan menutup sesi yang aktif. |
+| 8 | Uji proxy dan tampilkan latensi tanpa membuka tab baru. |
+| 9 | Tutup browser dan gateway, hapus sesi aktif dari memori. |
+| 10 | Periksa teks penawaran trial pada halaman aktif. Fitur ini tidak mengonfirmasi kelayakan akun atau biaya. |
+| 0 | Keluar. Ctrl+C, EOF, SIGTERM, dan SIGHUP juga menutup sesi. |
+
+Contoh login pada halaman formulir biasa
+
+1. Buka halaman lewat menu 1. Gunakan menu 6 untuk memeriksa tampilan bila perlu.
+2. Pilih 4. Tekan Enter tiga kali untuk selector bawaan email, sandi dan tombol submit. Jika formulir berbeda, masukkan selector unik seperti `#username`, `#pass`, `#login`. Pada domain resmi Idea.ai, selector bawaan juga membuka modal dan memilih mode masuk.
+3. Isi pengguna dan sandi. Status form terkirim hanya berarti tombol ditekan. Verifikasi hasil melalui halaman atau screenshot.
+4. Saat diminta, pilih 5. Gunakan Enter untuk mendeteksi kolom OTP atau isi misalnya `#otp`. Masukkan selector tombol misalnya `#verify`, lalu ketik kode. Tidak ada pembacaan email, pengambilan OTP otomatis, atau pengiriman ulang otomatis.
+
+Gunakan selector yang cocok dengan satu elemen. Menu login juga membaca variabel lingkungan `IDEA_SEL_EMAIL`, `IDEA_SEL_PASSWORD`, `IDEA_SEL_OPEN_AUTH`, `IDEA_SEL_MODE_LOGIN`, `IDEA_SEL_SUBMIT_LOGIN` dan `IDEA_SEL_OTP` bila diekspor ke proses. Jika situs berubah, gunakan menu 2 dan 3 untuk langkah terpisah.
+
+## Pengaturan dan privasi
+
+Pada Linux, CLI membuat `~/.config/idea-hrs/` dengan izin `0700`. File konfigurasi dan screenshot dibuat dengan izin `0600`. Gunakan `IDEA_CLI_DIR` untuk memilih direktori khusus di luar repositori. Windows menggunakan ACL pengguna. Pengaturan dapat dibuat dari menu 7. Contoh `config.json` yang ditulis secara atomik
+
+```json
+{
+  "headless": true,
+  "timeoutMs": 15000,
+  "proxy": "",
+  "proxyAuth": false
+}
+```
+
+Timeout operasi dan pemeriksaan proxy dapat diatur dari 1000 sampai 60000 ms. File rusak, symlink, atau izin Unix yang terlalu luas menghentikan startup. Periksa file serta pemilik direktori jika ini terjadi. CLI tidak menyimpan sandi, OTP, nilai form, cookie sesi, atau kredensial proxy di konfigurasi. Input rahasia tidak bergema di TTY. Log bertanda waktu ditulis ke terminal tanpa isi form, URL lengkap, atau error mentah Playwright. Gunakan `NO_COLOR=1` untuk menonaktifkan warna.
+
+Screenshot dibuat hanya atas permintaan dan menutupi elemen input, textarea, dan area edit biasa. Teks halaman, elemen khusus dan isi frame masih dapat berisi informasi pribadi. Hapus PNG saat tidak diperlukan. Hindari perekaman sesi dan log debug browser ketika menggunakan akun nyata.
+
+## Proxy tepercaya
+
+1. Pilih 7 → 3 dan masukkan alamat seperti `https://proxy.example.org:8443` tanpa username, sandi, path, atau query. Gunakan hanya server yang Anda kelola atau percayai. CLI mendukung upstream HTTP atau HTTPS. Utamakan HTTPS untuk autentikasi Basic karena HTTP biasa tidak mengenkripsi koneksi ke proxy.
+2. Pilih `y` bila proxy memakai Basic, atau `t` jika tidak. Kredensial diminta secara tersembunyi setiap kali gateway baru diperlukan.
+3. Jalankan 8. Pemeriksaan mengirim HEAD melalui gateway ke `https://example.com/` dan menerima HTTP 200–399 tanpa mengikuti redirect. Untuk endpoint yang Anda kelola, misalnya `IDEA_HEALTH_URL=https://status.example.org/health npm run cli`. Pastikan endpoint mendukung HEAD.
+4. Buka halaman dengan 1. Hasil pemeriksaan dipakai selama 90 detik dan diperbarui sebelum aksi berikutnya. Jika pemeriksaan gagal, sesi ditutup. Periksa endpoint, timeout, dan otorisasi proxy. Untuk kembali ke koneksi langsung secara eksplisit gunakan 7 → 4.
+
+Gateway memakai port acak di `127.0.0.1`, autentikasi lokal sementara, penerusan HTTP, dan tunnel CONNECT untuk HTTPS. Tidak ada pengambilan proxy publik, rotasi otomatis, atau fallback langsung jika proxy gagal. Respons navigasi 403, 429, 451 dan sejumlah tanda verifikasi menghentikan aksi di halaman itu. Deteksi tidak mencakup setiap bentuk pembatasan.
+
+## Sumber daya dan pengujian
+
+Untuk VPS 3 GB, CLI menjalankan satu pekerjaan setiap saat. Chromium baru diluncurkan ketika halaman dibuka, memakai satu konteks sementara dengan satu tab 1280×720. Popup, service worker dan media streaming dibatasi. Situs yang bergantung padanya mungkin tidak berfungsi penuh. Browser dan gateway dilepas setelah 10 menit menunggu di menu utama. RSS pada dashboard hanya mengukur proses Node. Pemakaian total mengikuti situs dan lingkungan VPS.
+
+```sh
+npm test
+npm run test:integration
+```
+
+Tes unit dan regresi memakai stub, termasuk simulasi kegagalan Telegram tanpa mengirim token. Dua tes dependensi Telegraf asli dilewati bila paket opsional tidak ada. Tes integrasi menjalankan Chromium headless dengan situs, formulir, dan proxy sementara di loopback. Tes tidak memakai akun, proxy publik, atau situs Idea.ai asli.
+
+Lihat [catatan arsitektur](docs/arsitektur.md) untuk pemisahan modul dan referensi PetaniProxy.
